@@ -1008,9 +1008,12 @@ public partial class MainWindow : Window
         {
             var result = MigrationManager.ImportConfig(dialog.FileName);
             var backupText = result.BackupDir is not null ? $"\n覆盖前已备份旧文件到：\n{result.BackupDir}" : "";
-            var authHint = !File.Exists(Path.Combine(Shell.AgentDir, "auth.json"))
-                ? "\n\n注意：配置包不含凭据文件 auth.json。首次打开 Pi 后请运行 /login custom 填入本地 CPA API Key（或复制旧机 auth.json），否则会提示 No models available。"
-                : "";
+            var authHint = result.CpaAuthStatus switch
+            {
+                CpaAuthSeedStatus.Seeded => $"\n\n已自动从本地 CLIProxyAPI 配置（{result.CpaAuthSource}）写入 auth.json，打开 Pi 即可直接使用模型。",
+                CpaAuthSeedStatus.NotFound => "\n\n注意：配置包不含凭据文件 auth.json，且未在本机检测到 CLIProxyAPI 配置。首次打开 Pi 后请运行 /login custom 填入本地 CPA API Key（或复制旧机 auth.json），否则会提示 No models available。",
+                _ => "",
+            };
             var answer = MessageBox.Show(
                 this,
                 $"已导入 {result.ImportedCount} 个配置文件到 {Shell.AgentDir}（跳过 {result.SkippedPrivateCount} 个私有条目）。{backupText}{authHint}\n\n是否立即运行「一键更新」安装 Pi 与全部工具？",

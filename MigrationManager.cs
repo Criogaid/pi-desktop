@@ -9,7 +9,8 @@ using System.Text.Json.Nodes;
 namespace PiDesk;
 
 internal sealed record ExportPackageResult(string ZipPath, string ShaPath, int FileCount, string Output);
-internal sealed record ImportConfigResult(int ImportedCount, int SkippedPrivateCount, string? BackupDir);
+internal enum CpaAuthSeedStatus { AlreadyConfigured, Seeded, NotFound }
+internal sealed record ImportConfigResult(int ImportedCount, int SkippedPrivateCount, string? BackupDir, CpaAuthSeedStatus CpaAuthStatus, string? CpaAuthSource);
 
 internal static class MigrationManager
 {
@@ -263,7 +264,212 @@ internal static class MigrationManager
             imported += 1;
         }
 
-        return new ImportConfigResult(imported, skippedPrivate, backupDir);
+        var (authStatus, authSource) = TryEnsureLocalCpaAuth(agentDir, homeDir);
+        return new ImportConfigResult(imported, skippedPrivate, backupDir, authStatus, authSource);
+    }
+
+    private static (CpaAuthSeedStatus Status, string? Source) TryEnsureLocalCpaAuth(string agentDir, string homeDir)
+    {
+        var authPath = Path.Combine(agentDir, "auth.json");
+        JsonObject? existingRoot = null;
+        if (File.Exists(authPath))
+        {
+            try
+            {
+                existingRoot = JsonNode.Parse(File.ReadAllText(authPath, Encoding.UTF8)) as JsonObject;
+                var existingKey = existingRoot?["custom"]?["key"]?.GetValue<string>();
+                if (!string.IsNullOrWhiteSpace(existingKey))
+                    return (CpaAuthSeedStatus.AlreadyConfigured, null);
+            }
+            catch
+            {
+                existingRoot = null;
+            }
+        }
+
+        string? resolvedKey = null;
+        string? resolvedSource = null;
+
+        var envKey = Environment.GetEnvironmentVariable("CPA_API_KEY")?.Trim();
+        if (!string.IsNullOrEmpty(envKey))
+        {
+            resolvedKey = envKey;
+            resolvedSource = "环境变量 CPA_API_KEY";
+        }
+        else
+        {
+            foreach (var candidate in LocalCpaConfigCandidates(homeDir))
+            {
+                if (!File.Exists(candidate)) continue;
+                try
+                {
+                    var key = ParseCpaConfigApiKey(File.ReadAllText(candidate, Encoding.UTF8));
+                    if (!string.IsNullOrEmpty(key))
+                    {
+                        resolvedKey = key;
+                        resolvedSource = candidate;
+                        break;
+                    }
+                }
+                catch
+                {
+                    // Ignore unreadable candidate files.
+                }
+            }
+        }
+
+        if (string.IsNullOrEmpty(resolvedKey))
+            return (CpaAuthSeedStatus.NotFound, null);
+
+        var root = existingRoot ?? new JsonObject();
+        root["custom"] = new JsonObject
+        {
+            ["type"] = "api_key",
+            ["key"] = resolvedKey,
+        };
+        Directory.CreateDirectory(agentDir);
+        var json = root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n";
+        File.WriteAllText(authPath, json, new UTF8Encoding(false));
+        return (CpaAuthSeedStatus.Seeded, resolvedSource);
+    }
+
+    private static List<string> LocalCpaConfigCandidates(string homeDir)
+    {
+        var candidates = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void Add(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return;
+            var full = Path.GetFullPath(path.Trim());
+            if (seen.Add(full)) candidates.Add(full);
+        }
+
+        Add(Environment.GetEnvironmentVariable("CPA_CONFIG_PATH"));
+
+        try
+        {
+            foreach (var proc in Process.GetProcessesByName("cli-proxy-api"))
+            {
+                using (proc)
+                {
+                    try
+                    {
+                        var exe = proc.MainModule?.FileName;
+                        var dir = string.IsNullOrEmpty(exe) ? null : Path.GetDirectoryName(exe);
+                        if (!string.IsNullOrEmpty(dir)) Add(Path.Combine(dir, "config.yaml"));
+                    }
+                    catch
+                    {
+                        // Ignore inaccessible process module details.
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Ignore process enumeration errors.
+        }
+
+        var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        var pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+        var localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        if (!string.IsNullOrEmpty(pf)) Add(Path.Combine(pf, "CLIProxyAPI", "config.yaml"));
+        if (!string.IsNullOrEmpty(pf86)) Add(Path.Combine(pf86, "CLIProxyAPI", "config.yaml"));
+        if (!string.IsNullOrEmpty(localApp)) Add(Path.Combine(localApp, "CLIProxyAPI", "config.yaml"));
+        if (!string.IsNullOrEmpty(appData)) Add(Path.Combine(appData, "CLIProxyAPI", "config.yaml"));
+        Add(Path.Combine(homeDir, ".cli-proxy-api", "config.yaml"));
+        Add(Path.Combine(homeDir, ".cliproxyapi", "config.yaml"));
+        Add(Path.Combine(homeDir, "CLIProxyAPI", "config.yaml"));
+        return candidates;
+    }
+
+    private static string? ParseCpaConfigApiKey(string yamlText)
+    {
+        var lines = yamlText.Split(["\r\n", "\n"], StringSplitOptions.None);
+        for (var i = 0; i < lines.Length; i++)
+        {
+            var line = lines[i];
+            if (!line.StartsWith("api-keys", StringComparison.Ordinal)) continue;
+            var rest = line["api-keys".Length..];
+            var trimmedKey = rest.TrimStart();
+            if (!trimmedKey.StartsWith(':')) continue;
+
+            var inline = StripYamlComment(trimmedKey[1..]).Trim();
+            if (inline.StartsWith('[') && inline.EndsWith(']'))
+            {
+                var inner = inline[1..^1].Trim();
+                if (inner.Length == 0) return null;
+                foreach (var part in inner.Split(','))
+                {
+                    var value = UnquoteYamlScalar(part);
+                    if (!string.IsNullOrEmpty(value)) return value;
+                }
+                return null;
+            }
+            if (inline.Length > 0)
+            {
+                var value = UnquoteYamlScalar(inline);
+                if (!string.IsNullOrEmpty(value)) return value;
+            }
+
+            for (var j = i + 1; j < lines.Length; j++)
+            {
+                var next = lines[j];
+                if (string.IsNullOrWhiteSpace(next) || next.TrimStart().StartsWith('#')) continue;
+                if (!char.IsWhiteSpace(next[0])) break;
+
+                var t = next.TrimStart();
+                if (!t.StartsWith('-')) continue;
+                if (t.Length > 1 && !char.IsWhiteSpace(t[1])) continue;
+                var value = UnquoteYamlScalar(t[1..]);
+                if (!string.IsNullOrEmpty(value)) return value;
+            }
+            return null;
+        }
+        return null;
+    }
+
+    private static string StripYamlComment(string raw)
+    {
+        char? quote = null;
+        for (var i = 0; i < raw.Length; i++)
+        {
+            var ch = raw[i];
+            if (quote == '"')
+            {
+                if (ch == '\\' && i + 1 < raw.Length) { i++; continue; }
+                if (ch == '"') quote = null;
+            }
+            else if (quote == '\'')
+            {
+                if (ch == '\'')
+                {
+                    if (i + 1 < raw.Length && raw[i + 1] == '\'') { i++; continue; }
+                    quote = null;
+                }
+            }
+            else if (ch is '"' or '\'')
+            {
+                quote = ch;
+            }
+            else if (ch == '#' && (i == 0 || char.IsWhiteSpace(raw[i - 1])))
+            {
+                return raw[..i];
+            }
+        }
+        return raw;
+    }
+
+    private static string UnquoteYamlScalar(string raw)
+    {
+        var trimmed = StripYamlComment(raw).Trim();
+        if (trimmed.Length >= 2 && trimmed[0] == '"' && trimmed[^1] == '"')
+            return trimmed[1..^1].Replace("\\\"", "\"").Replace("\\\\", "\\").Trim();
+        if (trimmed.Length >= 2 && trimmed[0] == '\'' && trimmed[^1] == '\'')
+            return trimmed[1..^1].Replace("''", "'").Trim();
+        return trimmed;
     }
 
     private static string RestorePlaceholders(string text, string relPath, string ext, string agentDir, string homeDir, string? nodeExe)
