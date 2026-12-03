@@ -1,0 +1,14 @@
+# Build & publish outputs
+bin/
+obj/
+out/
+dist/
+
+# Local scratch / backup / IDE files
+.codex/
+.vs/
+*.user
+*.suo
+*.log
+*.zip
+*.sha256

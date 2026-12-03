@@ -1,0 +1,374 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://pidesk.local/xterm.css">
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background: #1e1f22;
+    color: #dfe1e5;
+    overflow: hidden;
+  }
+  #root {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    padding: 6px 0 8px 10px;
+    background: #1e1f22;
+  }
+  .term-pane {
+    width: 100%;
+    height: 100%;
+    display: none;
+    overflow: hidden;
+  }
+  .term-pane.active {
+    display: block;
+  }
+  .xterm .composition-view {
+    display: none !important;
+  }
+  /* 右侧真实终端拖动条：贴齐右边缘，深色半透明，悬停/拖拽自动提亮 */
+  .xterm .xterm-viewport {
+    overflow-y: scroll !important;
+    background-color: #1e1f22 !important;
+  }
+  .xterm .xterm-viewport::-webkit-scrollbar {
+    width: 11px;
+  }
+  .xterm .xterm-viewport::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  .xterm .xterm-viewport::-webkit-scrollbar-thumb {
+    min-height: 36px;
+    background: rgba(255, 255, 255, 0.24);
+    border-radius: 5px;
+    border: 2px solid transparent;
+    background-clip: padding-box;
+  }
+  .xterm .xterm-viewport::-webkit-scrollbar-thumb:hover {
+    background: rgba(255, 255, 255, 0.40);
+    border: 2px solid transparent;
+    background-clip: padding-box;
+  }
+  .xterm .xterm-viewport::-webkit-scrollbar-thumb:active {
+    background: rgba(255, 255, 255, 0.55);
+    border: 2px solid transparent;
+    background-clip: padding-box;
+  }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script src="https://pidesk.local/xterm.js"></script>
+<script src="https://pidesk.local/addon-fit.js"></script>
+<script>
+(() => {
+  const root = document.getElementById("root");
+  const FONT_KEY = "pi-desk-term-font";
+  const DEFAULT_FONT = 16;
+  let currentFontSize = Number(localStorage.getItem(FONT_KEY)) || DEFAULT_FONT;
+  let activeKey = null;
+  const sessions = new Map();
+
+  function post(payload) {
+    if (window.chrome && window.chrome.webview) {
+      window.chrome.webview.postMessage(JSON.stringify(payload));
+    }
+  }
+
+  // 对齐网页版 ime.js：把输入法组字框钉在 Pi 自己画的反色块光标上，不被状态栏刷新带跑
+  const BOX_CHARS = "─│┌┐└┘├┤┬┴┼▏▕▁▔▌▐";
+  function setupIme(term) {
+    const screenElement = () => (term.element ? term.element.querySelector(".xterm-screen") : null);
+    let pinned = null;
+
+    function rowLine(row) {
+      const buffer = term.buffer.active;
+      return buffer.getLine(buffer.baseY + row);
+    }
+    function isBorder(text) {
+      return [...text].every((ch) => BOX_CHARS.includes(ch));
+    }
+    function contentSpan(row) {
+      const line = rowLine(row);
+      if (!line) return null;
+      let start = -1, end = -1, endWidth = 1;
+      for (let col = 0; col < line.length; col += 1) {
+        const cell = line.getCell(col);
+        if (!cell) continue;
+        const text = cell.getChars().trim();
+        if (!text || isBorder(text)) continue;
+        if (start < 0) start = col;
+        end = col;
+        endWidth = cell.getWidth ? cell.getWidth() || 1 : 1;
+      }
+      if (start < 0) return null;
+      return { start, end, after: end + endWidth, line };
+    }
+    function caretColumn(row) {
+      const span = contentSpan(row);
+      if (!span) return -1;
+      for (let col = span.start; col <= span.end; col += 1) {
+        const cell = span.line.getCell(col);
+        if (!cell || !cell.isInverse()) continue;
+        const text = cell.getChars();
+        if (!text || !text.trim()) return col;
+      }
+      const buffer = term.buffer.active;
+      if (buffer.cursorY === row && buffer.cursorX > span.start && buffer.cursorX <= span.after) {
+        return buffer.cursorX;
+      }
+      return span.after;
+    }
+    function inputRow() {
+      const floor = Math.max(0, term.rows - 12);
+      for (let row = term.rows - 1; row >= floor; row -= 1) {
+        const line = rowLine(row);
+        if (!line) continue;
+        const text = line.translateToString(true).trim();
+        if (!text) continue;
+        const dashes = [...text].filter((ch) => ch === "─").length;
+        if (dashes >= term.cols * 0.8) return row - 1;
+      }
+      return term.buffer.active.cursorY;
+    }
+    function currentCaret() {
+      const row = inputRow();
+      const col = caretColumn(row);
+      const element = screenElement();
+      if (!element || col < 0) return null;
+      const rect = element.getBoundingClientRect();
+      const cellW = rect.width / term.cols;
+      const cellH = rect.height / term.rows;
+      return { left: `${(col * cellW).toFixed(2)}px`, top: `${(row * cellH).toFixed(2)}px` };
+    }
+    function push(pos) {
+      const ta = term.textarea;
+      if (!ta || !pos) return;
+      if (ta.style.left !== pos.left) ta.style.left = pos.left;
+      if (ta.style.top !== pos.top) ta.style.top = pos.top;
+    }
+    if (term.textarea) {
+      const obs = new MutationObserver(() => { if (pinned) push(pinned); });
+      obs.observe(term.textarea, { attributes: true, attributeFilter: ["style"] });
+      term.textarea.addEventListener("compositionstart", () => { pinned = currentCaret(); push(pinned); }, true);
+      term.textarea.addEventListener("compositionupdate", () => { if (pinned) push(pinned); }, true);
+      term.textarea.addEventListener("compositionend", () => { pinned = null; }, true);
+    }
+    term.onCursorMove(() => push(pinned ?? currentCaret()));
+  }
+
+  function fitEntry(entry, forceSend) {
+    if (!entry || !entry.pane.classList.contains("active")) return;
+    try {
+      entry.fitAddon.fit();
+    } catch {
+      return;
+    }
+    const size = `${entry.term.cols}x${entry.term.rows}`;
+    if (!forceSend && size === entry.lastSize) return;
+    entry.lastSize = size;
+    post({ type: "resize", key: entry.key, cols: entry.term.cols, rows: entry.term.rows });
+  }
+
+  function setFontSize(nextSize) {
+    const clamped = Math.max(12, Math.min(32, Math.round(nextSize)));
+    currentFontSize = clamped;
+    localStorage.setItem(FONT_KEY, String(clamped));
+    for (const entry of sessions.values()) {
+      entry.term.options.fontSize = clamped;
+    }
+    if (activeKey && sessions.has(activeKey)) {
+      requestAnimationFrame(() => fitEntry(sessions.get(activeKey), true));
+    }
+  }
+
+  window.addEventListener("wheel", (event) => {
+    if (!event.ctrlKey) return;
+    event.preventDefault();
+    setFontSize(currentFontSize + (event.deltaY < 0 ? 1 : -1));
+  }, { passive: false });
+
+  window.addEventListener("keydown", (event) => {
+    if (!event.ctrlKey || event.shiftKey || event.altKey) return;
+    if (event.key === "=" || event.key === "+") {
+      event.preventDefault();
+      setFontSize(currentFontSize + 1);
+    } else if (event.key === "-") {
+      event.preventDefault();
+      setFontSize(currentFontSize - 1);
+    } else if (event.key === "0") {
+      event.preventDefault();
+      setFontSize(DEFAULT_FONT);
+    }
+  });
+
+  function activateEntry(key) {
+    activeKey = key;
+    for (const [k, entry] of sessions.entries()) {
+      entry.pane.classList.toggle("active", k === key);
+    }
+    const current = sessions.get(key);
+    if (!current) return;
+    window.__term = current.term;
+    requestAnimationFrame(() => {
+      fitEntry(current, false);
+      current.term.focus();
+    });
+  }
+
+  function createSession(key, isShell) {
+    let entry = sessions.get(key);
+    if (entry) {
+      activateEntry(key);
+      return;
+    }
+
+    const pane = document.createElement("div");
+    pane.className = "term-pane active";
+    for (const other of sessions.values()) other.pane.classList.remove("active");
+    root.appendChild(pane);
+
+    const term = new Terminal({
+      fontFamily: '"Cascadia Mono", "JetBrains Mono", Consolas, "Microsoft YaHei UI", monospace',
+      fontSize: currentFontSize,
+      lineHeight: 1.0,
+      cursorBlink: false,
+      scrollback: 1000,
+      allowProposedApi: true,
+      theme: {
+        background: "#1e1f22",
+        foreground: "#dfe1e5",
+        cursor: isShell ? "#dfe1e5" : "#1e1f22",
+        cursorAccent: "#1e1f22",
+        selectionBackground: "#2e436e",
+        black: "#1e1f22",
+        brightBlack: "#868a91",
+      },
+    });
+    const fitAddon = new FitAddon.FitAddon();
+    term.loadAddon(fitAddon);
+    term.open(pane);
+    if (!isShell) setupIme(term);
+
+    entry = { key, pane, term, fitAddon, lastSize: "", isShell };
+    sessions.set(key, entry);
+    activeKey = key;
+    window.__term = term;
+
+    term.onData((data) => {
+      post({ type: "input", key: entry.key, data });
+    });
+
+    term.attachCustomKeyEventHandler((event) => {
+      if (event.type !== "keydown") return true;
+      const k = event.key.toLowerCase();
+      // Ctrl+C：有选中时复制并取消选中；无选中时照旧发给 pi 中断当前轮
+      if (event.ctrlKey && !event.shiftKey && !event.altKey && k === "c") {
+        const selected = term.getSelection();
+        if (selected) {
+          post({ type: "copy", text: selected });
+          term.clearSelection();
+          return false;
+        }
+      }
+      // Ctrl+V：交由宿主读取剪贴板（文件/文件夹插带引号路径，截图自动存 PNG 插路径，纯文本走 term.paste）
+      if (event.ctrlKey && !event.shiftKey && !event.altKey && k === "v") {
+        event.preventDefault();
+        post({ type: "paste", key: entry.key });
+        return false;
+      }
+      if (event.ctrlKey && !event.shiftKey && !event.altKey && (k === "=" || k === "+" || k === "-" || k === "0")) {
+        return false;
+      }
+      return true;
+    });
+
+    pane.addEventListener("mousedown", () => term.focus());
+
+    try {
+      fitAddon.fit();
+    } catch {}
+    const cols = term.cols || 120;
+    const rows = term.rows || 36;
+    entry.lastSize = `${cols}x${rows}`;
+    term.focus();
+    post({ type: "ready", key: entry.key, cols, rows });
+  }
+
+  let fitTimer = null;
+  function scheduleFit() {
+    clearTimeout(fitTimer);
+    fitTimer = setTimeout(() => {
+      if (activeKey && sessions.has(activeKey)) {
+        fitEntry(sessions.get(activeKey), false);
+      }
+    }, 80);
+  }
+  window.addEventListener("resize", scheduleFit);
+  new ResizeObserver(scheduleFit).observe(root);
+
+  if (window.chrome && window.chrome.webview) {
+    window.chrome.webview.addEventListener("message", (event) => {
+      let msg;
+      try {
+        msg = typeof event.data === "string" ? JSON.parse(event.data) : event.data;
+      } catch {
+        return;
+      }
+      if (!msg || !msg.type) return;
+
+      if (msg.type === "create") {
+        createSession(msg.key, Boolean(msg.isShell));
+      } else if (msg.type === "activate") {
+        activateEntry(msg.key);
+      } else if (msg.type === "output") {
+        const entry = sessions.get(msg.key);
+        const seq = msg.seq;
+        if (entry) {
+          entry.term.write(msg.data, () => {
+            if (seq !== undefined) post({ type: "ack", key: entry.key, seq });
+          });
+        } else if (seq !== undefined) {
+          post({ type: "ack", key: msg.key, seq });
+        }
+      } else if (msg.type === "pasteText") {
+        const entry = sessions.get(msg.key);
+        if (entry && typeof msg.text === "string") entry.term.paste(msg.text);
+      } else if (msg.type === "rekey") {
+        const entry = sessions.get(msg.oldKey);
+        if (entry) {
+          sessions.delete(msg.oldKey);
+          entry.key = msg.newKey;
+          sessions.set(msg.newKey, entry);
+          if (activeKey === msg.oldKey) activeKey = msg.newKey;
+        }
+      } else if (msg.type === "close") {
+        const entry = sessions.get(msg.key);
+        if (entry) {
+          sessions.delete(msg.key);
+          try { entry.term.dispose(); } catch {}
+          entry.pane.remove();
+          if (activeKey === msg.key) activeKey = null;
+        }
+      } else if (msg.type === "focus") {
+        if (activeKey && sessions.has(activeKey)) {
+          sessions.get(activeKey).term.focus();
+        }
+      }
+    });
+  }
+
+  post({ type: "booted" });
+})();
+</script>
+</body>
+</html>
