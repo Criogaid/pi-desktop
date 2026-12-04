@@ -203,6 +203,7 @@ public partial class MainWindow : Window
         _clock.Start();
         UpdatePlaceholder();
         Closing += OnWindowClosing;
+        Activated += (_, _) => Dispatcher.BeginInvoke(DispatcherPriority.Input, () => Terminal.FocusActive());
         ContentRendered += (_, _) => OpenFromCommandLine();
     }
 
@@ -532,7 +533,7 @@ public partial class MainWindow : Window
             SyncTerminals();
 
             // 当前看着的终端如果自己退出了（比如用户在 pi 里连按两次 Ctrl+D），回到提示态
-            if (_activeKey is not null && !Terminal.IsOpen(_activeKey) && !Terminal.IsStarting(_activeKey))
+            if (RestartAllMenuItem.IsEnabled && _activeKey is not null && !Terminal.IsOpen(_activeKey) && !Terminal.IsStarting(_activeKey))
             {
                 _activeKey = null;
                 _activeFile = null;
@@ -1214,16 +1215,14 @@ public partial class MainWindow : Window
     /// 必须串行，一次拉起一堆 pi 会把机器拖死。
     private async void OnRestartAllTerminals(object sender, RoutedEventArgs e)
     {
-        var live = Terminal.OpenKeys()
-            .Where(key => Terminal.CanRestart(key) && (Terminal.IsOpen(key) || Terminal.IsStarting(key)))
-            .ToList();
-        if (live.Count == 0)
+        var targets = Terminal.CaptureRestartTargets();
+        if (targets.Count == 0)
         {
             ShowHint("现在没有开着的终端。");
             return;
         }
 
-        var busy = live.Count(key => Terminal.IsWorking(key));
+        var busy = targets.Count(target => Terminal.IsWorking(target.Key));
         if (busy > 0)
         {
             var answer = MessageBox.Show(
@@ -1239,17 +1238,35 @@ public partial class MainWindow : Window
         UpdateTerminalActions();
         try
         {
-            for (var index = 0; index < live.Count && IsVisible; index++)
+            RestartAllMenuItem.Header = "正在关闭全部终端…";
+            foreach (var target in targets)
+                Terminal.CloseKey(target.Key);
+
+            var closeWait = Stopwatch.StartNew();
+            while (IsVisible && !Terminal.FlushClosing() && closeWait.Elapsed < TimeSpan.FromSeconds(6))
+                await Task.Delay(100);
+            if (IsVisible)
+                await Task.Delay(300);
+
+            for (var index = 0; index < targets.Count && IsVisible; index++)
             {
-                RestartAllMenuItem.Header = $"正在重启终端 {index + 1}/{live.Count}…";
-                var key = live[index];
-                var nextKey = Terminal.RestartKey(key, activate: false);
-                if (nextKey is { Length: > 0 } && string.Equals(_activeKey, key, StringComparison.OrdinalIgnoreCase))
+                RestartAllMenuItem.Header = $"正在重启终端 {index + 1}/{targets.Count}…";
+                var target = targets[index];
+                var nextKey = target.Kind == TerminalKind.Shell
+                    ? Terminal.OpenShell(target.Cwd, activate: target.WasActive)
+                    : Terminal.OpenSession(target.SessionFile, target.Cwd, activate: target.WasActive);
+                if (target.WasActive && nextKey.Length > 0)
                 {
                     _activeKey = nextKey;
                     _activeFile = IsTempKey(nextKey) ? null : nextKey;
+                    EmptyHintOverlay.Visibility = Visibility.Collapsed;
                 }
-                await Task.Delay(900);
+
+                var startWait = Stopwatch.StartNew();
+                while (IsVisible && nextKey.Length > 0 && Terminal.IsStarting(nextKey) && startWait.Elapsed < TimeSpan.FromSeconds(4))
+                    await Task.Delay(100);
+                if (index + 1 < targets.Count)
+                    await Task.Delay(200);
             }
         }
         finally
@@ -1258,7 +1275,10 @@ public partial class MainWindow : Window
             RestartAllMenuItem.IsEnabled = true;
             if (IsVisible) UpdateTerminalActions();
         }
-        if (IsVisible) Refresh();
+        if (!IsVisible) return;
+        if (_activeKey is { Length: > 0 } active && Terminal.ActivateKey(active))
+            Terminal.FocusActive();
+        Refresh();
     }
 
     private void OnRestartTerminal(object sender, RoutedEventArgs e)

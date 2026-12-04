@@ -5,6 +5,8 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Threading;
 
@@ -33,6 +35,9 @@ internal static class Native
     public const uint SWP_SHOWWINDOW = 0x0040;
     public const uint SWP_HIDEWINDOW = 0x0080;
     public const uint GA_ROOT = 2;
+    public const uint GW_CHILD = 5;
+    public const uint WM_ACTIVATE = 0x0006;
+    public const int WA_ACTIVE = 1;
     public const uint WM_CLOSE = 0x0010;
 
     [DllImport("dwmapi.dll")]
@@ -94,10 +99,22 @@ internal static class Native
     public static extern IntPtr GetForegroundWindow();
 
     [DllImport("user32.dll")]
+    public static extern bool SetForegroundWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
     public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
 
     [DllImport("user32.dll")]
     public static extern bool AttachThreadInput(uint from, uint to, bool attach);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetWindow(IntPtr hwnd, uint cmd);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetFocus();
+
+    [DllImport("user32.dll")]
+    public static extern bool IsChild(IntPtr parent, IntPtr child);
 
     [DllImport("user32.dll")]
     public static extern IntPtr SetFocus(IntPtr hwnd);
@@ -106,6 +123,8 @@ internal static class Native
 internal enum TerminalKind { Session, Shell, Update, Check }
 
 internal sealed record PendingTerminalInfo(string Key, string Cwd, TerminalKind Kind, DateTime StartedAt, bool Starting, bool Working);
+
+internal sealed record RestartTarget(string Key, string Cwd, TerminalKind Kind, string? SessionFile, bool WasActive);
 
 internal sealed record DetachedTerminal(
     long Hwnd, string Tag, string Key, string Cwd, TerminalKind Kind, string? SessionFile, DateTime StartedAt);
@@ -187,6 +206,9 @@ internal sealed class TerminalWindow
     public IntPtr Handle { get; set; }
     public IntPtr Container { get; set; }
     public DateTime? LaunchedAt { get; private set; }
+    public DateTime? VisibleSince { get; set; }
+    public string? WaitForCloseTag { get; set; }
+    public bool NeedsInitialFocus { get; set; }
     public bool CloseSent { get; set; }
     public bool Exited => Handle != IntPtr.Zero && !Native.IsWindow(Handle);
     public int? LaunchExitCode => _launcher is { HasExited: true } proc ? proc.ExitCode : null;
@@ -329,6 +351,7 @@ internal sealed class TerminalWindow
 internal sealed class TerminalHost : HwndHost
 {
     private static readonly TimeSpan AttachTimeout = TimeSpan.FromSeconds(12);
+    private static readonly TimeSpan ColdStartReadyTimeout = TimeSpan.FromMilliseconds(500);
     private static readonly string TermsDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PiDesk", "terms");
     private static readonly string StatePath = Path.Combine(
@@ -359,6 +382,11 @@ internal sealed class TerminalHost : HwndHost
         _alignmentTimer.Tick += (_, _) =>
         {
             ResizeActive();
+            if (_active is { NeedsInitialFocus: true } active && FocusActiveTerminal(sendActivate: true, out var focusInChild))
+            {
+                if (focusInChild || _alignmentTicks >= 1)
+                    active.NeedsInitialFocus = false;
+            }
             if (++_alignmentTicks >= 6) _alignmentTimer.Stop();
         };
         SizeChanged += (_, _) => ResizeActive();
@@ -394,7 +422,7 @@ internal sealed class TerminalHost : HwndHost
         {
             if (window.LaunchedAt is null)
             {
-                if (IsClosing(window.SessionFile))
+                if (IsClosing(window))
                 {
                     if (DateTime.Now - window.StartedAt >= AttachTimeout)
                         FailStart(window, "旧终端仍在关闭。请关闭旧终端后再打开会话。");
@@ -420,13 +448,35 @@ internal sealed class TerminalHost : HwndHost
             if (!Native.IsWindowVisible(hwnd) && window.LaunchedAt is { } started && DateTime.Now - started < AttachTimeout)
                 continue;
 
+            // 冷启动时等待 WT 内部的 XAML Island 子窗口挂载完成再 SetParent，避免过早嵌入打断 TSF/IME 初始化。
+            window.VisibleSince ??= DateTime.Now;
+            if (Native.GetWindow(hwnd, Native.GW_CHILD) == IntPtr.Zero
+                && DateTime.Now - window.VisibleSince.Value < ColdStartReadyTimeout)
+                continue;
+
             try
             {
+                var hadForeground = Native.GetForegroundWindow() == hwnd;
                 window.Handle = hwnd;
                 // WT 可能在嵌入后继续完成初始化。由 PiDesk 的父窗口控制它能否显示。
                 EmbedHandle(window, hwnd);
+                window.NeedsInitialFocus = true;
                 window.ReleaseLauncher();
-                if (ReferenceEquals(_active, window)) ShowActive();
+                if (hadForeground)
+                {
+                    var root = Native.GetAncestor(_surface, Native.GA_ROOT);
+                    var fg = Native.GetForegroundWindow();
+                    if (root != IntPtr.Zero && (fg == IntPtr.Zero || fg == hwnd))
+                        Native.SetForegroundWindow(root);
+                }
+                if (ReferenceEquals(_active, window))
+                {
+                    ShowActive();
+                }
+                else if (hadForeground && _active is { Handle: var activeHwnd } && activeHwnd != IntPtr.Zero)
+                {
+                    FocusActiveTerminal(sendActivate: true, out _);
+                }
                 TerminalWindow.Log($"嵌入 Windows Terminal tag={window.Tag} hwnd=0x{hwnd:X}");
             }
             catch (Win32Exception error)
@@ -503,6 +553,58 @@ internal sealed class TerminalHost : HwndHost
     private static bool SameBounds(Native.RECT a, Native.RECT b) =>
         a.Left == b.Left && a.Top == b.Top && a.Right == b.Right && a.Bottom == b.Bottom;
 
+    public void FocusActive() => FocusActiveTerminal(sendActivate: true, out _);
+
+    protected override void OnGotKeyboardFocus(KeyboardFocusChangedEventArgs e)
+    {
+        base.OnGotKeyboardFocus(e);
+        FocusActiveTerminal(sendActivate: true, out _);
+    }
+
+    private bool FocusActiveTerminal(bool sendActivate, out bool focusInChild)
+    {
+        focusInChild = false;
+        if (_active is not { Handle: var hwnd, Container: var container }
+            || hwnd == IntPtr.Zero || container == IntPtr.Zero || _surface == IntPtr.Zero
+            || Visibility != Visibility.Visible)
+            return false;
+
+        var root = Native.GetAncestor(_surface, Native.GA_ROOT);
+        if (root == IntPtr.Zero || Native.GetForegroundWindow() != root)
+            return false;
+
+        if (Keyboard.FocusedElement is TextBoxBase
+            or System.Windows.Controls.MenuItem
+            or System.Windows.Controls.ContextMenu)
+            return false;
+
+        var thread = Native.GetWindowThreadProcessId(_surface, out _);
+        var terminalThread = Native.GetWindowThreadProcessId(hwnd, out _);
+        if (thread == 0 || terminalThread == 0)
+            return false;
+
+        var attached = thread != terminalThread && Native.AttachThreadInput(thread, terminalThread, true);
+        try
+        {
+            var focused = Native.GetFocus();
+            if (focused != IntPtr.Zero && Native.IsChild(hwnd, focused))
+            {
+                focusInChild = true;
+                return true;
+            }
+            if (sendActivate)
+                Native.PostMessage(hwnd, Native.WM_ACTIVATE, new IntPtr(Native.WA_ACTIVE), IntPtr.Zero);
+            Native.SetFocus(hwnd);
+            var after = Native.GetFocus();
+            focusInChild = after != IntPtr.Zero && Native.IsChild(hwnd, after);
+            return true;
+        }
+        finally
+        {
+            if (attached) Native.AttachThreadInput(thread, terminalThread, false);
+        }
+    }
+
     private void ShowActive()
     {
         if (_active is not { Handle: var hwnd, Container: var container }
@@ -514,16 +616,10 @@ internal sealed class TerminalHost : HwndHost
         Native.SetWindowPos(container, IntPtr.Zero, 0, 0, 0, 0, flags);
         _alignmentTicks = 0;
         _alignmentTimer.Start();
-        if (Native.GetForegroundWindow() != Native.GetAncestor(_surface, Native.GA_ROOT)) return;
-
-        var thread = Native.GetWindowThreadProcessId(_surface, out _);
-        var terminalThread = Native.GetWindowThreadProcessId(hwnd, out _);
-        if (!Native.AttachThreadInput(thread, terminalThread, true)) return;
-        try { Native.SetFocus(hwnd); }
-        finally { Native.AttachThreadInput(thread, terminalThread, false); }
+        FocusActiveTerminal(sendActivate: true, out _);
     }
 
-    public string OpenSession(string? sessionFile, string cwd, bool activate = true)
+    public string OpenSession(string? sessionFile, string cwd, bool activate = true, string? waitForCloseTag = null)
     {
         SyncWindows(sessionFile is null ? null : new HashSet<string>(StringComparer.OrdinalIgnoreCase) { sessionFile });
         var key = sessionFile ?? $"new:{Guid.NewGuid():N}";
@@ -532,11 +628,11 @@ internal sealed class TerminalHost : HwndHost
             if (activate) ActivateKey(key);
             return key;
         }
-        return OpenWindow(new TerminalWindow(key, cwd, TerminalKind.Session, sessionFile), activate);
+        return OpenWindow(new TerminalWindow(key, cwd, TerminalKind.Session, sessionFile) { WaitForCloseTag = waitForCloseTag }, activate);
     }
 
-    public string OpenShell(string cwd, bool activate = true) =>
-        OpenWindow(new TerminalWindow($"shell:{Guid.NewGuid():N}", cwd, TerminalKind.Shell), activate);
+    public string OpenShell(string cwd, bool activate = true, string? waitForCloseTag = null) =>
+        OpenWindow(new TerminalWindow($"shell:{Guid.NewGuid():N}", cwd, TerminalKind.Shell) { WaitForCloseTag = waitForCloseTag }, activate);
 
     public string OpenUpdate(string cwd)
     {
@@ -556,14 +652,17 @@ internal sealed class TerminalHost : HwndHost
 
     public bool CanRestart(string key) => _windows.TryGetValue(key, out var window) && window.Kind is not (TerminalKind.Update or TerminalKind.Check);
 
-    private bool IsClosing(string? sessionFile) => sessionFile is not null && _closing.Any(w =>
-        !w.Exited && string.Equals(w.SessionFile, sessionFile, StringComparison.OrdinalIgnoreCase));
+    private bool IsClosing(TerminalWindow window) =>
+        (window.WaitForCloseTag is not null && _closing.Any(w =>
+            !w.Exited && string.Equals(w.Tag, window.WaitForCloseTag, StringComparison.OrdinalIgnoreCase)))
+        || (window.SessionFile is not null && _closing.Any(w =>
+            !w.Exited && string.Equals(w.SessionFile, window.SessionFile, StringComparison.OrdinalIgnoreCase)));
 
     private string OpenWindow(TerminalWindow window, bool activate = true)
     {
         try
         {
-            if (!IsClosing(window.SessionFile)) window.Start();
+            if (!IsClosing(window)) window.Start();
         }
         catch (Exception error) when (error is IOException or InvalidOperationException or Win32Exception)
         {
@@ -595,6 +694,8 @@ internal sealed class TerminalHost : HwndHost
     private void HideActive()
     {
         _alignmentTimer.Stop();
+        if (_active is { } current)
+            current.NeedsInitialFocus = false;
         if (_active is { Container: var container } && container != IntPtr.Zero)
             Native.SetWindowPos(container, IntPtr.Zero, 0, 0, 0, 0,
                 Native.SWP_NOSIZE | Native.SWP_NOMOVE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_HIDEWINDOW);
@@ -639,9 +740,26 @@ internal sealed class TerminalHost : HwndHost
     {
         if (!_windows.TryGetValue(key, out var window) || window.Kind is TerminalKind.Update or TerminalKind.Check) return null;
         var show = activate || ReferenceEquals(_active, window);
+        var oldTag = window.Tag;
         CloseKey(key);
-        var next = window.Kind == TerminalKind.Shell ? OpenShell(window.Cwd, show) : OpenSession(window.SessionFile, window.Cwd, show);
+        var next = window.Kind == TerminalKind.Shell
+            ? OpenShell(window.Cwd, show, waitForCloseTag: oldTag)
+            : OpenSession(window.SessionFile, window.Cwd, show, waitForCloseTag: oldTag);
         return next.Length == 0 ? null : next;
+    }
+
+    public List<RestartTarget> CaptureRestartTargets() =>
+        _windows.Values
+            .Where(w => !w.Exited && CanRestart(w.Key))
+            .OrderBy(w => ReferenceEquals(_active, w) ? 1 : 0)
+            .ThenBy(w => w.StartedAt)
+            .Select(w => new RestartTarget(w.Key, w.Cwd, w.Kind, w.SessionFile, ReferenceEquals(_active, w)))
+            .ToList();
+
+    public bool FlushClosing()
+    {
+        _closing.RemoveAll(TryCloseWindow);
+        return _closing.Count == 0;
     }
 
     public void SyncWindows(IReadOnlySet<string>? visibleSessions = null)
@@ -883,6 +1001,7 @@ internal sealed class TerminalHost : HwndHost
             try
             {
                 EmbedHandle(window, hwnd);
+                window.NeedsInitialFocus = true;
                 _windows.Add(window.Key, window);
                 TerminalWindow.Log($"重新接管 Windows Terminal tag={window.Tag} hwnd=0x{hwnd:X}");
             }
