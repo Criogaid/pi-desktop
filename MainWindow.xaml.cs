@@ -280,6 +280,7 @@ public partial class MainWindow : Window
 
     private void OnWindowStateChanged(object? sender, EventArgs e)
     {
+        Terminal.SetHostMinimized(WindowState == WindowState.Minimized);
         MaximizeWindowButton.Tag = null;
         UpdateWindowInsets(VisualTreeHelper.GetDpi(this));
     }

@@ -367,6 +367,7 @@ internal sealed class TerminalHost : HwndHost
     private readonly DispatcherTimer _alignmentTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
     private int _alignmentTicks;
     private TerminalWindow? _active;
+    private bool _hostMinimized;
     private IntPtr _surface;
     private string _lastStateJson = "";
 
@@ -689,6 +690,13 @@ internal sealed class TerminalHost : HwndHost
         ShowActive();
         PublishState();
         return true;
+    }
+
+    public void SetHostMinimized(bool minimized)
+    {
+        if (_hostMinimized == minimized) return;
+        _hostMinimized = minimized;
+        PublishState();
     }
 
     private void HideActive()
@@ -1094,7 +1102,7 @@ internal sealed class TerminalHost : HwndHost
                     starting = w.Handle == IntPtr.Zero,
                     open = w.Handle != IntPtr.Zero,
                     workingSince = w.WorkingSince,
-                    active = ReferenceEquals(_active, w),
+                    active = !_hostMinimized && ReferenceEquals(_active, w),
                 })
                 .ToArray();
 
@@ -1102,22 +1110,23 @@ internal sealed class TerminalHost : HwndHost
             {
                 pid = Environment.ProcessId,
                 alive,
+                hostMinimized = _hostMinimized,
                 activeKey = _active?.Key,
                 terminals,
             };
             var json = JsonSerializer.Serialize(payload);
             if (alive && string.Equals(json, _lastStateJson, StringComparison.Ordinal)) return;
-            _lastStateJson = json;
 
             var dir = Path.GetDirectoryName(StatePath);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             var temp = $"{StatePath}.{Environment.ProcessId}.tmp";
             File.WriteAllText(temp, json);
             File.Move(temp, StatePath, overwrite: true);
+            _lastStateJson = json;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            // 状态快照只服务于外部查询，写失败不影响宿主运行
+            // 保留上一次写成功的快照，让下一次发布能重试写入。
         }
     }
 }
