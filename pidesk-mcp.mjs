@@ -18,6 +18,22 @@ const SERVER_INFO = {
   version: "1.0.0",
 };
 
+const SERVER_INSTRUCTIONS = `PiDesk MCP orchestration rules:
+1. Proactive Parallel vs. Serial Multi-Session Dispatch (EFFICIENCY FIRST):
+   - NEVER restrict one conversation to a single Pi session. Decide session topology upfront by dependency structure and wall-clock efficiency, without waiting for the user to explicitly ask for multiple sessions.
+   - PARALLEL (proactively open 2-N Pi sessions): Whenever work splits into independent workstreams — e.g. multiple workspaces/repos, disjoint modules or file sets, independent bug fixes, parallel research/audit alongside implementation, or independent verification tracks — call open_session(..., activate=false, sessionName="<workstream>") multiple times, dispatch all of them concurrently via send_message, and watch them asynchronously (one background wait per session for immediate per-stream wakeup, or pidesk-ctl wait-many for a batch). When multiple sessions edit the SAME git repo, assign explicit non-overlapping file/module scopes (or separate git worktrees) to prevent edit conflicts. Keep active concurrency practical (typically 2-4 sessions unless more clearly speeds delivery; avoid overlapping heavy full builds/benchmarks on the same repo/CPU).
+   - SERIAL (reuse 1 Pi session): When steps have strict sequential dependencies, modify the same files/interfaces together, or are small enough that splitting adds coordination overhead instead of speed.
+2. Adaptive 3-Tier Watchdog for Long-Running Tasks (MANDATORY): Whenever you dispatch long-running task(s) to Pi session(s) via send_message and wait in the background, you MUST ALSO schedule an adaptive check-in timer (auto-cancelled if the wait task completes earlier) using ONLY three fixed tiers: 3 min (180s), 10 min (600s), and 20 min (1200s). Start at 3 min (180s). When running multiple Pi sessions in parallel, use ONE shared watchdog timer that checks all still-running sessions concisely in a single wakeup.
+3. Low-Token Check-In: On each check-in, call read_session(target, turns=1, tailMessages=6, maxChars=800, includeToolCalls=true) so only essential status, latest summary, and recent tool names/errors are returned. Keep check-ins concise to minimize token usage.
+4. Immediate Live Steering (Code/Architecture Only): The moment you detect repeated code/build/layout errors (>=2 retries on the same technical failure), scope/architecture drift, or wasted loops, IMMEDIATELY call send_message(target, message, mode="steer") to inject a concrete course correction into the active turn.
+5. Strict Non-Interference Boundaries (HARD RULES):
+   - NEVER switch any Pi session's model without explicit user instruction.
+   - NEVER call abort_session or intervene when Pi hits 503, 429, rate limits, or other API/server errors; leave retry/backoff entirely to Pi's built-in backoff plugin.
+   - Scope boundary: ONLY govern task direction, architecture, and code quality — NEVER interfere with server/API/account availability issues.
+6. Adaptive Tier Adjustment (3m / 10m / 20m ONLY):
+   - Confirmed healthy / on track (or waiting on API backoff): step DOWN frequency (3m -> 10m -> 20m).
+   - Technical/direction problems detected or just steered: step UP frequency back to 3m (180s) until verified resolved.`;
+
 const TOOLS = [
   {
     name: "list_workspaces",
@@ -76,7 +92,7 @@ const TOOLS = [
   {
     name: "open_session",
     description:
-      "Open a new Pi session (automatically adding its workspace in PiDesk if new) or reopen an existing persisted Pi session inside PiDesk. Waits until the session inbox is ready.",
+      "Open a new Pi session (automatically adding its workspace in PiDesk if new) or reopen an existing persisted Pi session inside PiDesk. Waits until the session inbox is ready. Call multiple times (with activate=false and distinct sessionName labels) to fan out independent workstreams in parallel across the same or different workspaces.",
     inputSchema: {
       type: "object",
       properties: {
@@ -95,6 +111,15 @@ const TOOLS = [
         activate: {
           type: "boolean",
           description: "Focus this terminal tab in PiDesk (default false so background work does not steal desktop focus).",
+        },
+        sessionName: {
+          type: "string",
+          description: "Optional display name to label this session/workstream immediately after opening.",
+        },
+        thinkingLevel: {
+          type: "string",
+          enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+          description: "Optional thinking level to set immediately after opening (never switches model).",
         },
       },
       additionalProperties: false,
@@ -132,7 +157,7 @@ const TOOLS = [
   {
     name: "send_message",
     description:
-      "Send a task or follow-up prompt into a live PiDesk Pi session non-blockingly. Returns baseTurnSeq and the exact background waitCommand to watch for agent_settled.",
+      "Send a task or follow-up prompt into a live PiDesk Pi session non-blockingly. Can be called concurrently across multiple Pi sessions to execute independent workstreams in parallel. Returns baseTurnSeq and the exact background waitCommand to watch for agent_settled. For long-running tasks, pair background waits with a shared adaptive 3-tier watchdog timer (3m/10m/20m) and use mode='steer' immediately to correct drift or repeated technical errors.",
     inputSchema: {
       type: "object",
       required: ["target", "message"],
@@ -161,7 +186,7 @@ const TOOLS = [
   {
     name: "read_session",
     description:
-      "Read recent turns and the latest assistant response from a Pi session JSONL file (works whether live or closed).",
+      "Read recent turns and the latest assistant response from a Pi session JSONL file (works whether live or closed). Returns compact tail messages by default to save tokens. For watchdog check-ins, pass turns=1, tailMessages=6, maxChars=800.",
     inputSchema: {
       type: "object",
       required: ["target"],
@@ -172,19 +197,25 @@ const TOOLS = [
         },
         turns: {
           type: "integer",
-          description: "Number of recent user turns to include (default 6).",
+          description: "Number of recent user turns to include (default 3).",
           minimum: 1,
           maximum: 50,
         },
+        tailMessages: {
+          type: "integer",
+          description: "Maximum trailing messages to return after slicing turns (default 10; use 6 for low-token watchdog check-ins).",
+          minimum: 1,
+          maximum: 200,
+        },
         maxChars: {
           type: "integer",
-          description: "Maximum characters per message block (default 4000).",
+          description: "Maximum characters per message block (default 1500; use 800 for watchdog check-ins).",
           minimum: 200,
           maximum: 32000,
         },
         includeToolCalls: {
           type: "boolean",
-          description: "Include compact tool call names and tool errors (default true).",
+          description: "Include compact tool call names and truncated tool errors (default true).",
         },
       },
       additionalProperties: false,
@@ -259,6 +290,8 @@ async function callTool(name, args = {}) {
         sessionId: args.sessionId,
         sessionFile: args.sessionFile,
         activate: Boolean(args.activate),
+        sessionName: args.sessionName,
+        thinkingLevel: args.thinkingLevel,
       });
     case "configure_session":
       return await configureSession(args.target, {
@@ -273,8 +306,9 @@ async function callTool(name, args = {}) {
       });
     case "read_session":
       return readSession(args.target, {
-        turns: typeof args.turns === "number" ? args.turns : 6,
-        maxChars: typeof args.maxChars === "number" ? args.maxChars : 4000,
+        turns: typeof args.turns === "number" ? args.turns : 3,
+        tailMessages: typeof args.tailMessages === "number" ? args.tailMessages : 10,
+        maxChars: typeof args.maxChars === "number" ? args.maxChars : 1500,
         includeToolCalls: args.includeToolCalls !== false,
       });
     case "abort_session":
@@ -315,6 +349,7 @@ async function handleMessage(msg) {
         protocolVersion: params?.protocolVersion || "2024-11-05",
         capabilities: { tools: {} },
         serverInfo: SERVER_INFO,
+        instructions: SERVER_INSTRUCTIONS,
       });
       return;
     }

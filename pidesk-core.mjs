@@ -868,7 +868,15 @@ function waitForTermReady(tag, timeoutMs = 15000) {
   });
 }
 
-export async function openSession({ cwd, sessionId, sessionFile, activate = false, waitReadyMs = 15000 } = {}) {
+export async function openSession({
+  cwd,
+  sessionId,
+  sessionFile,
+  activate = false,
+  sessionName,
+  thinkingLevel,
+  waitReadyMs = 15000,
+} = {}) {
   const payload = { action: "open_session", activate: Boolean(activate) };
   if (cwd) payload.cwd = resolve(cwd);
   if (sessionId) payload.sessionId = sessionId;
@@ -880,15 +888,23 @@ export async function openSession({ cwd, sessionId, sessionFile, activate = fals
   }
 
   await waitForTermReady(receipt.tag, waitReadyMs);
+  let configureReceipt = null;
+  if (sessionName || thinkingLevel) {
+    const cfg = await configureSession(receipt.tag, { sessionName, thinkingLevel });
+    configureReceipt = cfg.receipt;
+  }
   const live = collectLiveSessions().find((s) => s.tag.toLowerCase() === receipt.tag.toLowerCase());
   return {
     receipt,
+    ...(configureReceipt ? { configureReceipt } : {}),
     session: live || {
       tag: receipt.tag,
       key: receipt.key,
       cwd: receipt.cwd,
       sessionFile: receipt.sessionFile || null,
       sessionId: receipt.sessionId || null,
+      sessionName: sessionName || null,
+      thinkingLevel: thinkingLevel || null,
       inboxReady: true,
     },
   };
@@ -1085,7 +1101,7 @@ function summarizeMessageContent(content, includeToolCalls, maxChars) {
   };
 }
 
-export function readSession(target, { turns = 6, maxChars = 4000, includeToolCalls = true } = {}) {
+export function readSession(target, { turns = 6, maxChars = 4000, includeToolCalls = true, tailMessages = 12 } = {}) {
   const session = resolveSession(target, { includeClosed: true });
   if (!session.sessionFile || !existsSync(session.sessionFile)) {
     return {
@@ -1184,6 +1200,30 @@ export function readSession(target, { turns = 6, maxChars = 4000, includeToolCal
     }
   }
 
+  let omittedMessages = 0;
+  if (Number.isInteger(tailMessages) && tailMessages > 0 && sliced.length > tailMessages) {
+    omittedMessages = sliced.length - tailMessages;
+    sliced = sliced.slice(-tailMessages);
+  }
+
+  const compactMessages = sliced.map((entry) => {
+    if (entry.role === "assistant") {
+      const item = { role: "assistant", timestamp: entry.timestamp };
+      if (entry.text) item.text = entry.text;
+      if (entry.toolCalls?.length) item.tools = entry.toolCalls.map((tc) => tc.name);
+      return item;
+    }
+    if (entry.role === "toolError") {
+      return {
+        role: "toolError",
+        timestamp: entry.timestamp,
+        toolName: entry.toolName,
+        text: truncate(entry.text || "", 300),
+      };
+    }
+    return entry;
+  });
+
   return {
     session: {
       tag: session.tag,
@@ -1197,7 +1237,8 @@ export function readSession(target, { turns = 6, maxChars = 4000, includeToolCal
       turnSeq: session.turnSeq,
     },
     lastAssistantText,
-    messages: sliced,
+    ...(omittedMessages > 0 ? { omittedMessages } : {}),
+    messages: compactMessages,
   };
 }
 
@@ -1327,5 +1368,64 @@ export async function waitForTurn(target, { afterSeq, timeoutMs = 1800000, readT
     lastAssistantText: readResult.lastAssistantText,
     messages: readResult.messages,
     git,
+  };
+}
+
+export function parseWaitSpec(spec) {
+  const raw = String(spec || "").trim();
+  const at = raw.lastIndexOf("@");
+  if (at > 0) {
+    const seqStr = raw.slice(at + 1);
+    if (/^\d+$/.test(seqStr)) {
+      return { target: raw.slice(0, at), afterSeq: Number(seqStr) };
+    }
+  }
+  return { target: raw, afterSeq: undefined };
+}
+
+export async function waitForMany(specs, { mode = "all", timeoutMs = 1800000, readTurns = 3 } = {}) {
+  if (!Array.isArray(specs) || specs.length === 0) {
+    throw new Error("waitForMany requires at least one target spec.");
+  }
+  if (mode !== "all" && mode !== "any") {
+    throw new Error(`Invalid waitForMany mode "${mode}". Expected "all" or "any".`);
+  }
+  const normalized = specs.map((item) =>
+    typeof item === "string"
+      ? parseWaitSpec(item)
+      : { target: String(item.target || ""), afterSeq: item.afterSeq },
+  );
+
+  if (mode === "any") {
+    const first = await Promise.race(
+      normalized.map((item, index) =>
+        waitForTurn(item.target, { afterSeq: item.afterSeq, timeoutMs, readTurns }).then((result) => ({
+          index,
+          spec: item,
+          ok: true,
+          result,
+        })),
+      ),
+    );
+    return { mode: "any", completed: first };
+  }
+
+  const settled = await Promise.allSettled(
+    normalized.map((item) => waitForTurn(item.target, { afterSeq: item.afterSeq, timeoutMs, readTurns })),
+  );
+  const results = settled.map((entry, index) =>
+    entry.status === "fulfilled"
+      ? { index, spec: normalized[index], ok: true, result: entry.value }
+      : {
+          index,
+          spec: normalized[index],
+          ok: false,
+          error: entry.reason instanceof Error ? entry.reason.message : String(entry.reason),
+        },
+  );
+  return {
+    mode: "all",
+    allOk: results.every((r) => r.ok),
+    results,
   };
 }

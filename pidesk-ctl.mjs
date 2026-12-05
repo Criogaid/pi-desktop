@@ -10,6 +10,7 @@ import {
   openSession,
   readSession,
   sendMessage,
+  waitForMany,
   waitForTurn,
 } from "./pidesk-core.mjs";
 
@@ -62,11 +63,12 @@ function usage() {
   node pidesk-ctl.mjs status [--all] [--workspace <dir|name>] [--json] [query]
   node pidesk-ctl.mjs workspaces [--json]
   node pidesk-ctl.mjs models [target] [--json]
-  node pidesk-ctl.mjs open [--cwd <dir>] [--session <id|file>] [--activate] [--json]
+  node pidesk-ctl.mjs open [--cwd <dir>] [--session <id|file>] [--name <title>] [--thinking <level>] [--activate] [--json]
   node pidesk-ctl.mjs configure <target> [--model <provider/id>] [--thinking <level>] [--name <title>] [--json]
   node pidesk-ctl.mjs send <target> <message> [--mode followUp|steer|idle] [--no-expand] [--timeout ms] [--json]
   node pidesk-ctl.mjs read <target> [--turns N] [--max-chars N] [--json]
   node pidesk-ctl.mjs wait <target> [--after-seq N] [--timeout ms] [--turns N] [--json]
+  node pidesk-ctl.mjs wait-many <target[@afterSeq]> [<target[@afterSeq]> ...] [--mode all|any] [--timeout ms] [--turns N] [--json]
   node pidesk-ctl.mjs abort <target> [--json]
   node pidesk-ctl.mjs focus <target> [--json]
   node pidesk-ctl.mjs close <target> [--json]`);
@@ -124,6 +126,8 @@ async function main() {
       sessionId: flags.session && !String(flags.session).endsWith(".jsonl") ? flags.session : undefined,
       sessionFile: flags.session && String(flags.session).endsWith(".jsonl") ? flags.session : undefined,
       activate: Boolean(flags.activate),
+      sessionName: flags.name,
+      thinkingLevel: flags.thinking,
     });
     if (jsonOut) {
       console.log(JSON.stringify(result, null, 2));
@@ -205,6 +209,34 @@ async function main() {
       console.log(JSON.stringify(result, null, 2));
     } else {
       console.log(`Settled (${result.reason}, turnSeq=${result.turnSeq}):\n${result.lastAssistantText}`);
+    }
+    return;
+  }
+
+  if (cmd === "wait-many") {
+    if (positional.length < 1) {
+      usage();
+      process.exit(1);
+    }
+    const mode = flags.mode === "any" ? "any" : "all";
+    const result = await waitForMany(positional, {
+      mode,
+      timeoutMs: flags.timeout ? Number(flags.timeout) : 1800000,
+      readTurns: flags.turns ? Number(flags.turns) : 3,
+    });
+    if (jsonOut) {
+      console.log(JSON.stringify(result, null, 2));
+    } else if (result.mode === "any") {
+      const c = result.completed.result;
+      console.log(`First settled: ${c.session.shortId} (${c.reason}, turnSeq=${c.turnSeq})\n${c.lastAssistantText}`);
+    } else {
+      for (const item of result.results) {
+        if (item.ok) {
+          console.log(`[OK] ${item.result.session.shortId} (${item.result.reason}, turnSeq=${item.result.turnSeq})`);
+        } else {
+          console.log(`[ERR] ${item.spec.target}: ${item.error}`);
+        }
+      }
     }
     return;
   }
