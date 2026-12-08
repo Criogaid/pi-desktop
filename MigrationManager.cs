@@ -1,14 +1,13 @@
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace PiDesk;
 
-internal sealed record ExportPackageResult(string ZipPath, string ShaPath, int FileCount, string Output);
+internal sealed record ExportPackageResult(string ZipPath, int FileCount, string Output);
 internal enum CpaAuthSeedStatus { AlreadyConfigured, Seeded, NotFound }
 internal sealed record ImportConfigResult(int ImportedCount, int SkippedPrivateCount, string? BackupDir, CpaAuthSeedStatus CpaAuthStatus, string? CpaAuthSource);
 
@@ -60,34 +59,43 @@ internal static class MigrationManager
         var outDir = Path.GetFullPath(targetDirectory);
         Directory.CreateDirectory(outDir);
 
+        const string internalRoot = "PiDesk";
         var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
-        var rootName = $"PiDesk-{stamp}";
-        var zipPath = Path.Combine(outDir, $"{rootName}.zip");
-        var shaPath = zipPath + ".sha256";
+        var zipPath = Path.Combine(outDir, $"PiDesk-{stamp}.zip");
+        var tempZip = Path.Combine(Path.GetTempPath(), $"pidesk-export-{Guid.NewGuid():N}.zip");
         var count = 0;
 
-        if (File.Exists(zipPath)) File.Delete(zipPath);
-        using (var archive = ZipFile.Open(zipPath, ZipArchiveMode.Create))
+        try
         {
-            foreach (var file in Directory.EnumerateFiles(sourceDir, "*", SearchOption.AllDirectories))
+            using (var archive = ZipFile.Open(tempZip, ZipArchiveMode.Create))
             {
-                var rel = Path.GetRelativePath(sourceDir, file);
-                if (ShouldSkipExeFile(rel)) continue;
-                var entryName = $"{rootName}/{rel.Replace('\\', '/')}";
-                archive.CreateEntryFromFile(file, entryName, CompressionLevel.Optimal);
-                count += 1;
+                foreach (var file in Directory.EnumerateFiles(sourceDir, "*", SearchOption.AllDirectories))
+                {
+                    var rel = Path.GetRelativePath(sourceDir, file);
+                    if (ShouldSkipExeFile(rel)) continue;
+                    var entryName = $"{internalRoot}/{rel.Replace('\\', '/')}";
+                    archive.CreateEntryFromFile(file, entryName, CompressionLevel.Optimal);
+                    count += 1;
+                }
+            }
+
+            if (count == 0)
+                throw new InvalidOperationException($"当前运行目录没有可打包的 PiDesk 文件：{sourceDir}");
+
+            File.Copy(tempZip, zipPath, overwrite: true);
+            return new ExportPackageResult(zipPath, count, "");
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(tempZip)) File.Delete(tempZip);
+            }
+            catch
+            {
+                // Ignore temp cleanup failure.
             }
         }
-
-        if (count == 0)
-        {
-            File.Delete(zipPath);
-            throw new InvalidOperationException($"当前运行目录没有可打包的 PiDesk 文件：{sourceDir}");
-        }
-
-        var digest = ComputeSha256(zipPath);
-        File.WriteAllText(shaPath, $"{digest}  {Path.GetFileName(zipPath)}\n", new UTF8Encoding(false));
-        return new ExportPackageResult(zipPath, shaPath, count, "");
     }
 
     public static async Task<ExportPackageResult> ExportConfigAsync(string targetDirectory)
@@ -146,13 +154,6 @@ internal static class MigrationManager
                 .FirstOrDefault() ?? throw new FileNotFoundException($"未在 {outDir} 找到生成的配置压缩包。");
         }
 
-        var shaPath = zipPath + ".sha256";
-        if (!File.Exists(shaPath))
-        {
-            var digest = ComputeSha256(zipPath);
-            File.WriteAllText(shaPath, $"{digest}  {Path.GetFileName(zipPath)}\n", new UTF8Encoding(false));
-        }
-
         var count = 0;
         foreach (var line in stdout.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
         {
@@ -163,7 +164,7 @@ internal static class MigrationManager
             break;
         }
 
-        return new ExportPackageResult(zipPath, shaPath, count, stdout.Trim());
+        return new ExportPackageResult(zipPath, count, stdout.Trim());
     }
 
     public static ImportConfigResult ImportConfig(string zipPath)
@@ -171,17 +172,6 @@ internal static class MigrationManager
         var fullZip = Path.GetFullPath(zipPath);
         if (!File.Exists(fullZip))
             throw new FileNotFoundException($"找不到配置压缩包：{fullZip}", fullZip);
-
-        var shaPath = fullZip + ".sha256";
-        if (File.Exists(shaPath))
-        {
-            var expected = File.ReadAllText(shaPath, Encoding.UTF8).Trim().Split([' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
-            if (string.IsNullOrEmpty(expected) || expected.Length != 64)
-                throw new InvalidDataException($"校验文件格式无效：{shaPath}");
-            var actual = ComputeSha256(fullZip);
-            if (!string.Equals(expected, actual, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException($"配置包 SHA-256 校验失败。\n预期：{expected}\n实际：{actual}");
-        }
 
         var agentDir = Path.GetFullPath(Shell.AgentDir);
         var homeDir = Path.GetFullPath(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
@@ -533,12 +523,5 @@ internal static class MigrationManager
         return ext.Equals(".pdb", StringComparison.OrdinalIgnoreCase)
             || ext.Equals(".zip", StringComparison.OrdinalIgnoreCase)
             || ext.Equals(".sha256", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static string ComputeSha256(string filePath)
-    {
-        using var stream = File.OpenRead(filePath);
-        var hash = SHA256.HashData(stream);
-        return Convert.ToHexString(hash).ToLowerInvariant();
     }
 }

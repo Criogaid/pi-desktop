@@ -70,6 +70,9 @@
         <Trigger Property="IsPressed" Value="True">
           <Setter Property="Background" Value="{StaticResource LayerPressed}" />
         </Trigger>
+        <Trigger Property="Tag" Value="Pressed">
+          <Setter Property="Background" Value="{StaticResource LayerPressed}" />
+        </Trigger>
       </Style.Triggers>
     </Style>
 
@@ -232,19 +235,15 @@
                 Click="OnDropdownButtonClick" ToolTip="更多操作">
           <Button.ContextMenu>
             <ContextMenu>
-              <MenuItem Header="刷新列表" InputGestureText="F5" Click="OnRefreshClick" />
-              <MenuItem x:Name="RestartAllMenuItem" Header="重启全部终端" Click="OnRestartAllTerminals" />
               <MenuItem Header="一键更新 Pi" Click="OnUpdatePi" />
-              <MenuItem Header="清理 14 天前会话" Click="OnPruneClick" />
-              <Separator />
-              <MenuItem x:Name="ImportConfigMenuItem" Header="导入配置…" Click="OnImportConfig" />
-              <MenuItem x:Name="ExportConfigMenuItem" Header="导出配置…" Click="OnExportConfig" />
-              <MenuItem Header="环境自检" Click="OnCheckEnvironment" />
-              <Separator />
               <MenuItem x:Name="RebuildMenuItem" Header="编译并重开" Click="OnRebuildClick" />
-              <MenuItem x:Name="ExportExeMenuItem" Header="导出 EXE…" Click="OnExportExe" />
-              <Separator />
+              <MenuItem x:Name="RestartAllMenuItem" Header="重启全部终端" Click="OnRestartAllTerminals" />
+              <MenuItem Header="清理 14 天前会话" Click="OnPruneClick" />
               <MenuItem Header="退出并关闭全部终端" Click="OnExitAndCloseAll" />
+              <Separator />
+              <MenuItem x:Name="ExportExeMenuItem" Header="导出 EXE…" Click="OnExportExe" />
+              <MenuItem x:Name="ExportConfigMenuItem" Header="导出配置…" Click="OnExportConfig" />
+              <MenuItem x:Name="ImportConfigMenuItem" Header="导入配置…" Click="OnImportConfig" />
             </ContextMenu>
           </Button.ContextMenu>
         </Button>
@@ -311,7 +310,6 @@
               <ColumnDefinition Width="32" />
               <ColumnDefinition Width="*" />
               <ColumnDefinition Width="Auto" />
-              <ColumnDefinition Width="30" />
             </Grid.ColumnDefinitions>
             <Path Style="{StaticResource IconStroke}" Data="{StaticResource SearchIcon}"
                   Width="14" Height="14" HorizontalAlignment="Center" VerticalAlignment="Center" />
@@ -319,14 +317,12 @@
                        Margin="2,0,0,0" VerticalAlignment="Center" Foreground="{StaticResource Faint}"
                        TextTrimming="CharacterEllipsis" IsHitTestVisible="False" />
             <TextBox x:Name="Filter" Grid.Column="1" Background="Transparent" BorderThickness="0" FontSize="15"
-                     Padding="1,0" VerticalContentAlignment="Center" Foreground="{StaticResource Text}"
+                     Padding="1,0,6,0" VerticalContentAlignment="Center" Foreground="{StaticResource Text}"
                      CaretBrush="{StaticResource Text}" AutomationProperties.Name="搜索工作区或会话"
                      TextChanged="OnFilterChanged" />
             <Button x:Name="ClearFilterButton" Grid.Column="2" Style="{StaticResource RowAction}"
-                    Content="{StaticResource CloseIcon}" Visibility="Collapsed"
+                    Content="{StaticResource CloseIcon}" Visibility="Collapsed" Margin="0,0,4,0"
                     Click="OnClearFilterClick" ToolTip="清空搜索" />
-            <Button Grid.Column="3" Style="{StaticResource RowAction}" Content="{StaticResource RefreshIcon}"
-                    Click="OnRefreshClick" ToolTip="刷新列表（F5）" />
           </Grid>
         </Border>
 

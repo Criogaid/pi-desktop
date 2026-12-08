@@ -243,7 +243,7 @@ public static class Sessions
             {
                 return cached.Item;
             }
-            if (info.Length > cached.Length)
+            if (info.Length > cached.Length && !string.IsNullOrEmpty(cached.Item.Detail))
             {
                 var updatedCached = DescribeAppended(file, info, cached.Length, cached.Item);
                 Cache[file] = (info.Length, info.LastWriteTimeUtc, updatedCached);

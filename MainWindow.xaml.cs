@@ -105,8 +105,11 @@ public partial class MainWindow : Window
     private const int WmNcCalcSize = 0x0083;
     private const int WmNcHitTest = 0x0084;
     private const int WmNcMouseMove = 0x00A0;
+    private const int WmNcLButtonDown = 0x00A1;
+    private const int WmNcLButtonUp = 0x00A2;
     private const int WmNcMouseLeave = 0x02A2;
     private const int WmMouseMove = 0x0200;
+    private const int WmLButtonUp = 0x0202;
     private const int HtMaxButton = 9;
     private const int WsMaximize = 0x01000000;
     private const int WvrRedraw = 0x0300;
@@ -133,7 +136,9 @@ public partial class MainWindow : Window
     private static extern int GetSystemMetricsForDpi(int index, uint dpi);
 
     private readonly DispatcherTimer _refresh = new() { Interval = TimeSpan.FromSeconds(4) };
+    private readonly DispatcherTimer _watchDebounce = new() { Interval = TimeSpan.FromMilliseconds(250) };
     private readonly DispatcherTimer _clock = new() { Interval = TimeSpan.FromSeconds(1) };
+    private FileSystemWatcher? _sessionsWatcher;
     private readonly Dictionary<string, SessionVm> _vms = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _collapsed = new(StringComparer.OrdinalIgnoreCase);
     private List<string> _workOrder = new();
@@ -147,6 +152,7 @@ public partial class MainWindow : Window
     private string _signature = "";
     private Point? _dragStart;
     private bool _isDragging;
+    private bool _maximizePressed;
     private bool _loadingSessions;
     private HostCommandListener? _hostCommands;
 
@@ -155,10 +161,6 @@ public partial class MainWindow : Window
 
     public MainWindow()
     {
-        if (Environment.GetCommandLineArgs().Contains("--software-render", StringComparer.OrdinalIgnoreCase))
-        {
-            RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
-        }
         InitializeComponent();
         SourceInitialized += OnWindowSourceInitialized;
         DpiChanged += (_, e) => UpdateWindowInsets(e.NewDpi);
@@ -199,11 +201,21 @@ public partial class MainWindow : Window
         _hostCommands.Start();
         _refresh.Tick += (_, _) => OnPollTick();
         _refresh.Start();
+        _watchDebounce.Tick += (_, _) =>
+        {
+            _watchDebounce.Stop();
+            OnPollTick();
+        };
+        TryStartSessionsWatcher();
         _clock.Tick += (_, _) => UpdateTimes();
         _clock.Start();
         UpdatePlaceholder();
         Closing += OnWindowClosing;
-        Activated += (_, _) => Dispatcher.BeginInvoke(DispatcherPriority.Input, () => Terminal.FocusActive());
+        Activated += (_, _) =>
+        {
+            OnPollTick();
+            Dispatcher.BeginInvoke(DispatcherPriority.Input, () => Terminal.FocusActive());
+        };
         ContentRendered += (_, _) => OpenFromCommandLine();
     }
 
@@ -257,11 +269,27 @@ public partial class MainWindow : Window
                 return new IntPtr(HtMaxButton);
             }
         }
-        else if (message == WmNcMouseMove && wParam.ToInt32() == HtMaxButton)
+        if (message == WmNcLButtonDown && wParam.ToInt32() == HtMaxButton)
+        {
+            _maximizePressed = true;
+            MaximizeWindowButton.Tag = "Pressed";
+            handled = true;
+            return IntPtr.Zero;
+        }
+        if (message == WmNcLButtonUp && wParam.ToInt32() == HtMaxButton)
+        {
+            var wasPressed = _maximizePressed;
+            _maximizePressed = false;
+            MaximizeWindowButton.Tag = null;
+            if (wasPressed) ToggleMaximizeWindow();
+            handled = true;
+            return IntPtr.Zero;
+        }
+        if (message == WmNcMouseMove && wParam.ToInt32() == HtMaxButton)
         {
             if (MaximizeWindowButton.Tag is null)
             {
-                MaximizeWindowButton.Tag = "Hover";
+                MaximizeWindowButton.Tag = _maximizePressed ? "Pressed" : "Hover";
                 var tracking = new MouseTracking
                 {
                     Size = (uint)Marshal.SizeOf<MouseTracking>(),
@@ -271,8 +299,9 @@ public partial class MainWindow : Window
                 TrackMouseEvent(ref tracking);
             }
         }
-        else if (message is WmNcMouseMove or WmNcMouseLeave or WmMouseMove)
+        else if (message is WmNcMouseMove or WmNcMouseLeave or WmMouseMove or WmLButtonUp)
         {
+            _maximizePressed = false;
             MaximizeWindowButton.Tag = null;
         }
         return IntPtr.Zero;
@@ -281,6 +310,7 @@ public partial class MainWindow : Window
     private void OnWindowStateChanged(object? sender, EventArgs e)
     {
         Terminal.SetHostMinimized(WindowState == WindowState.Minimized);
+        _maximizePressed = false;
         MaximizeWindowButton.Tag = null;
         UpdateWindowInsets(VisualTreeHelper.GetDpi(this));
     }
@@ -303,7 +333,9 @@ public partial class MainWindow : Window
 
     private void OnMinimizeWindow(object sender, RoutedEventArgs e) => SystemCommands.MinimizeWindow(this);
 
-    private void OnMaximizeWindow(object sender, RoutedEventArgs e)
+    private void OnMaximizeWindow(object sender, RoutedEventArgs e) => ToggleMaximizeWindow();
+
+    private void ToggleMaximizeWindow()
     {
         if (WindowState == WindowState.Maximized) SystemCommands.RestoreWindow(this);
         else SystemCommands.MaximizeWindow(this);
@@ -521,8 +553,66 @@ public partial class MainWindow : Window
         }
     }
 
+    private void TryStartSessionsWatcher()
+    {
+        if (_sessionsWatcher is not null) return;
+        var root = Sessions.Root;
+        if (!Directory.Exists(root)) return;
+        try
+        {
+            var watcher = new FileSystemWatcher(root)
+            {
+                IncludeSubdirectories = true,
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size,
+                EnableRaisingEvents = true,
+            };
+            FileSystemEventHandler onChanged = (_, _) => ScheduleWatchRefresh();
+            RenamedEventHandler onRenamed = (_, _) => ScheduleWatchRefresh();
+            watcher.Created += onChanged;
+            watcher.Changed += onChanged;
+            watcher.Deleted += onChanged;
+            watcher.Renamed += onRenamed;
+            watcher.Error += (_, _) => Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
+            {
+                DisposeSessionsWatcher();
+                TryStartSessionsWatcher();
+                OnPollTick();
+            });
+            _sessionsWatcher = watcher;
+        }
+        catch (Exception error)
+        {
+            TerminalWindow.Log($"启动会话目录监听失败：{error.Message}");
+        }
+    }
+
+    private void ScheduleWatchRefresh()
+    {
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
+        {
+            _watchDebounce.Stop();
+            _watchDebounce.Start();
+        });
+    }
+
+    private void DisposeSessionsWatcher()
+    {
+        if (_sessionsWatcher is null) return;
+        try
+        {
+            _sessionsWatcher.EnableRaisingEvents = false;
+            _sessionsWatcher.Dispose();
+        }
+        catch
+        {
+            // Ignore watcher dispose failure.
+        }
+        _sessionsWatcher = null;
+    }
+
     private async void OnPollTick()
     {
+        TryStartSessionsWatcher();
         if (_isDragging || _loadingSessions) return;
         _loadingSessions = true;
         try
@@ -981,16 +1071,6 @@ public partial class MainWindow : Window
         ListScroll.ScrollToTop();
     }
 
-    private void OnCheckEnvironment(object sender, RoutedEventArgs e)
-    {
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        if (SideColumn.Width.Value < 1) SetSidebarOpen(true);
-        var key = Terminal.OpenCheck(home);
-        if (key.Length == 0) return;
-        SelectTemporaryTerminal(key, home, "环境自检");
-        ListScroll.ScrollToTop();
-    }
-
     private void OnImportConfig(object sender, RoutedEventArgs e)
     {
         var dialog = new OpenFileDialog
@@ -1039,12 +1119,11 @@ public partial class MainWindow : Window
     private async void OnExportConfig(object sender, RoutedEventArgs e)
     {
         var initialDir = MigrationManager.DefaultConfigExportDir();
-        Directory.CreateDirectory(initialDir);
         var dialog = new OpenFolderDialog
         {
             Title = "选择配置导出目录",
-            InitialDirectory = initialDir,
         };
+        if (Directory.Exists(initialDir)) dialog.InitialDirectory = initialDir;
         if (dialog.ShowDialog(this) != true) return;
 
         ExportConfigMenuItem.IsEnabled = false;
@@ -1054,7 +1133,7 @@ public partial class MainWindow : Window
             var result = await MigrationManager.ExportConfigAsync(dialog.FolderName);
             PromptOpenExportFolder(
                 "导出配置成功",
-                $"配置复刻包已生成（{result.FileCount} 个文件）：\n{result.ZipPath}\n{result.ShaPath}\n\n是否打开所在文件夹？",
+                $"配置复刻包已生成（{result.FileCount} 个文件）：\n{result.ZipPath}\n\n是否打开所在文件夹？",
                 result.ZipPath);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or Win32Exception)
@@ -1071,12 +1150,11 @@ public partial class MainWindow : Window
     private void OnExportExe(object sender, RoutedEventArgs e)
     {
         var initialDir = MigrationManager.DefaultExeExportDir();
-        Directory.CreateDirectory(initialDir);
         var dialog = new OpenFolderDialog
         {
             Title = "选择 PiDesk EXE 导出目录",
-            InitialDirectory = initialDir,
         };
+        if (Directory.Exists(initialDir)) dialog.InitialDirectory = initialDir;
         if (dialog.ShowDialog(this) != true) return;
 
         ExportExeMenuItem.IsEnabled = false;
@@ -1086,7 +1164,7 @@ public partial class MainWindow : Window
             var result = MigrationManager.ExportExe(dialog.FolderName);
             PromptOpenExportFolder(
                 "导出 EXE 成功",
-                $"PiDesk 迁移包已生成（{result.FileCount} 个文件）：\n{result.ZipPath}\n{result.ShaPath}\n\n是否打开所在文件夹？",
+                $"PiDesk 迁移包已生成（{result.FileCount} 个文件）：\n{result.ZipPath}\n\n是否打开所在文件夹？",
                 result.ZipPath);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
@@ -1137,12 +1215,7 @@ public partial class MainWindow : Window
         Reload(force: true);
     }
 
-    private void OnRefreshClick(object sender, RoutedEventArgs e)
-    {
-        Refresh();
-    }
-
-    /// 相当于网页版「刷新页面」：丢掉所有缓存，按磁盘现状把整棵树重画一遍，不动终端。
+    /// 丢掉缓存并按磁盘现状重画侧栏，不动终端。
     private void Refresh()
     {
         _vms.Clear();
@@ -1173,13 +1246,6 @@ public partial class MainWindow : Window
 
     private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
     {
-        if (Keyboard.Modifiers == ModifierKeys.None && e.Key == Key.F5)
-        {
-            if (Keyboard.FocusedElement is DependencyObject target && InsideTerminal(target)) return;
-            e.Handled = true;
-            Refresh();
-            return;
-        }
         if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.B)
         {
             if (Keyboard.FocusedElement is DependencyObject focused && InsideTerminal(focused)) return;
@@ -1637,6 +1703,8 @@ public partial class MainWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         _hostCommands?.Dispose();
+        DisposeSessionsWatcher();
+        _watchDebounce.Stop();
         _refresh.Stop();
         _clock.Stop();
         if (Terminal.CloseAllOnExit) Terminal.Shutdown(clearDetached: true);
