@@ -181,11 +181,20 @@
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="ContextMenu">
-            <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
-                    BorderThickness="{TemplateBinding BorderThickness}"
-                    CornerRadius="8" Padding="{TemplateBinding Padding}">
-              <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle" />
-            </Border>
+            <!-- 右下留白给阴影；菜单弹窗本身是透明分层窗口，留白处不会画出底色。
+                 阴影单独一层垫在下面，效果挂在内容上会让文字失去 ClearType。 -->
+            <Grid Margin="0,0,10,10" MinWidth="168">
+              <Border Background="{TemplateBinding Background}" CornerRadius="8">
+                <Border.Effect>
+                  <DropShadowEffect Color="Black" Direction="300" ShadowDepth="3" BlurRadius="10" Opacity="0.5" />
+                </Border.Effect>
+              </Border>
+              <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                      BorderThickness="{TemplateBinding BorderThickness}"
+                      CornerRadius="8" Padding="{TemplateBinding Padding}">
+                <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle" />
+              </Border>
+            </Grid>
           </ControlTemplate>
         </Setter.Value>
       </Setter>
@@ -240,6 +249,10 @@
         </Setter.Value>
       </Setter>
     </Style>
+
+    <!-- 菜单内的分隔线按 MenuItem.SeparatorStyleKey 取样式，不会用上面的隐式样式，否则会落回系统主题的亮色线。 -->
+    <Style x:Key="{x:Static MenuItem.SeparatorStyleKey}" TargetType="Separator"
+           BasedOn="{StaticResource {x:Type Separator}}" />
 
     <Style x:Key="SideSplitter" TargetType="GridSplitter">
       <Setter Property="Width" Value="5" />
