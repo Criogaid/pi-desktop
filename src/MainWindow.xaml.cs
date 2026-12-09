@@ -443,6 +443,10 @@ public partial class MainWindow : Window
         Terminal.SuspendFocusRecovery();
     }
 
+    // 拖完侧栏分隔条后把键盘焦点交还终端，而不是留在分隔条上。
+    private void OnSplitterDragCompleted(object sender, System.Windows.Controls.Primitives.DragCompletedEventArgs e) =>
+        RestoreTerminalFocus();
+
     private void RestoreTerminalFocus()
     {
         CancelPendingFocusRestore();

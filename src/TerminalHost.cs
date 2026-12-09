@@ -129,6 +129,9 @@ internal static class Native
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool IsZoomed(IntPtr hwnd);
 
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetCapture();
+
     public const int SM_CYSIZEFRAME = 33;
     public const int SM_CXPADDEDBORDER = 92;
 
@@ -890,6 +893,11 @@ internal sealed class TerminalHost : HwndHost
         if (Keyboard.FocusedElement is TextBoxBase
             or System.Windows.Controls.MenuItem
             or System.Windows.Controls.ContextMenu)
+            return false;
+
+        // 用户正拖着侧栏分隔条等控件时不抢焦点：跨线程 SetFocus 会让本线程丢掉鼠标捕获，拖动随之被取消。
+        // 返回 false 让复核定时器稍后重试，松手后再把焦点交还终端。
+        if (Mouse.Captured is not null || Native.GetCapture() != IntPtr.Zero)
             return false;
 
         var thread = Native.GetWindowThreadProcessId(_surface, out _);
