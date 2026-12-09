@@ -289,9 +289,11 @@ export function collectLiveSessions() {
 
   const hostState = readJsonSafe(statePath);
   const hostAlive = Boolean(hostState && hostState.alive !== false && isPidAlive(hostState.pid));
+  const hostTags = new Set();
   if (hostAlive && Array.isArray(hostState.terminals)) {
     for (const t of hostState.terminals) {
       if (!t || typeof t.tag !== "string") continue;
+      hostTags.add(t.tag.toLowerCase());
       byTag.set(t.tag, {
         tag: t.tag,
         key: t.key || null,
@@ -516,6 +518,13 @@ export function collectLiveSessions() {
     }
   }
 
+  const fileCounts = new Map();
+  for (const s of byTag.values()) {
+    if (s.kind !== "Session" || !s.sessionFile) continue;
+    const key = s.sessionFile.toLowerCase();
+    fileCounts.set(key, (fileCounts.get(key) || 0) + 1);
+  }
+
   const sessions = [];
   for (const s of byTag.values()) {
     if (s.kind !== "Session") continue;
@@ -525,6 +534,9 @@ export function collectLiveSessions() {
     const state = s.starting ? "starting" : s.workingSince ? "working" : "idle";
     const sessionId = s.sessionId || meta.sessionId;
     const shortId = sessionId && sessionId.length > 8 ? sessionId.slice(-8) : (meta.shortId || "PI");
+    const trackedByHost = hostAlive ? hostTags.has(String(s.tag || "").toLowerCase()) : null;
+    const orphaned = hostAlive ? !trackedByHost : false;
+    const duplicateLiveCount = s.sessionFile ? (fileCounts.get(s.sessionFile.toLowerCase()) || 1) : 1;
     sessions.push({
       tag: s.tag,
       key: s.key,
@@ -537,6 +549,9 @@ export function collectLiveSessions() {
       model: s.model ?? meta.lastModel ?? null,
       thinkingLevel: s.thinkingLevel ?? null,
       active: s.active,
+      trackedByHost,
+      orphaned,
+      ...(duplicateLiveCount > 1 ? { duplicateLiveCount } : {}),
       inboxReady: s.inboxReady,
       inbox: s.inbox,
       sessionId,

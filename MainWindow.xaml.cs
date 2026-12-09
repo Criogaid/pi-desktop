@@ -43,6 +43,12 @@ public sealed class SessionVm : INotifyPropertyChanged
 
     public bool Active { get; set; }
 
+    public bool Archived { get; set; }
+
+    public bool HasOrphanWorking { get; set; }
+
+    public string ArchiveTip => Archived ? "取消归档" : "归档会话";
+
     public bool IsUtility { get; init; }
 
     public bool IsPending => File is null;
@@ -154,6 +160,8 @@ public partial class MainWindow : Window
     private bool _isDragging;
     private bool _maximizePressed;
     private bool _loadingSessions;
+    private bool _showArchived;
+    private int _archivedLimit = 50;
     private HostCommandListener? _hostCommands;
 
     private static readonly string StatePath = Path.Combine(
@@ -237,12 +245,24 @@ public partial class MainWindow : Window
 
         if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000))
         {
+            ApplyWindowCorners(hwnd);
+            var borderColor = 0x00333333;
+            Native.DwmSetWindowAttribute(hwnd, Native.DWMWA_BORDER_COLOR, ref borderColor, sizeof(int));
             // 后注册的钩子先于 WindowChrome 处理最大化按钮的命中测试。
             HwndSource.FromHwnd(hwnd)?.AddHook(WindowChromeHook);
             Native.SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, Native.SWP_FRAMECHANGED |
                 Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
         }
         UpdateWindowInsets(VisualTreeHelper.GetDpi(this));
+    }
+
+    private void ApplyWindowCorners(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || !OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000)) return;
+        var preference = WindowState == WindowState.Maximized
+            ? Native.DWMWCP_DONOTROUND
+            : Native.DWMWCP_ROUND;
+        Native.DwmSetWindowAttribute(hwnd, Native.DWMWA_WINDOW_CORNER_PREFERENCE, ref preference, sizeof(int));
     }
 
     private IntPtr WindowChromeHook(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -312,6 +332,7 @@ public partial class MainWindow : Window
         Terminal.SetHostMinimized(WindowState == WindowState.Minimized);
         _maximizePressed = false;
         MaximizeWindowButton.Tag = null;
+        ApplyWindowCorners(new WindowInteropHelper(this).Handle);
         UpdateWindowInsets(VisualTreeHelper.GetDpi(this));
     }
 
@@ -683,6 +704,7 @@ public partial class MainWindow : Window
     {
         var allCwds = _loaded.Select(w => w.Cwd)
             .Concat(Terminal.PendingTerminals().Where(p => p.Kind == TerminalKind.Session).Select(p => p.Cwd))
+            .Concat(Terminal.AllExternalTerms().Select(e => e.Cwd).Where(c => !string.IsNullOrWhiteSpace(c)).Cast<string>())
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 
@@ -697,13 +719,44 @@ public partial class MainWindow : Window
 
     private List<WorkspaceItem> OrderedWorkspaces()
     {
-        var byCwd = _loaded.ToDictionary(w => w.Cwd, StringComparer.OrdinalIgnoreCase);
+        var byCwd = new Dictionary<string, WorkspaceItem>(StringComparer.OrdinalIgnoreCase);
+        var loadedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var w in _loaded)
+        {
+            var copy = new WorkspaceItem { Cwd = w.Cwd, Name = w.Name };
+            copy.Sessions.AddRange(w.Sessions);
+            byCwd[w.Cwd] = copy;
+            foreach (var s in w.Sessions) loadedFiles.Add(s.File);
+        }
         foreach (var pending in Terminal.PendingTerminals().Where(p => p.Kind == TerminalKind.Session))
         {
             if (!byCwd.ContainsKey(pending.Cwd))
             {
                 byCwd[pending.Cwd] = new WorkspaceItem { Cwd = pending.Cwd, Name = Sessions.FolderName(pending.Cwd) };
             }
+        }
+        foreach (var ext in Terminal.AllExternalTerms())
+        {
+            if (loadedFiles.Contains(ext.File) || string.IsNullOrWhiteSpace(ext.Cwd)) continue;
+            loadedFiles.Add(ext.File);
+            if (!byCwd.TryGetValue(ext.Cwd, out var ws))
+            {
+                ws = new WorkspaceItem { Cwd = ext.Cwd, Name = Sessions.FolderName(ext.Cwd) };
+                byCwd[ext.Cwd] = ws;
+            }
+            var caption = !string.IsNullOrWhiteSpace(ext.SessionName)
+                ? ext.SessionName!
+                : Path.GetFileNameWithoutExtension(ext.File);
+            ws.Sessions.Add(new SessionItem
+            {
+                File = ext.File,
+                Id = ext.SessionId ?? Path.GetFileNameWithoutExtension(ext.File),
+                Cwd = ext.Cwd,
+                Title = ext.SessionName ?? "",
+                Detail = "",
+                Caption = caption,
+                UpdatedAt = ext.WorkingSince ?? DateTime.Now,
+            });
         }
 
         var rank = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -715,9 +768,17 @@ public partial class MainWindow : Window
             .ToList();
     }
 
+    private void RenderCurrent()
+    {
+        if (_isDragging) return;
+        _signature = Signature();
+        Render();
+        UpdateTimes();
+    }
+
     private string Signature()
     {
-        var parts = new List<string> { Filter.Text, _activeCwd ?? "", _activeKey ?? "", _activeFile ?? "" };
+        var parts = new List<string> { Filter.Text, _activeCwd ?? "", _activeKey ?? "", _activeFile ?? "", _showArchived ? $"arch:{_archivedLimit}" : "arch:0" };
         parts.AddRange(_workOrder);
         parts.AddRange(_collapsed.OrderBy(item => item, StringComparer.OrdinalIgnoreCase));
         foreach (var workspace in _loaded)
@@ -725,13 +786,14 @@ public partial class MainWindow : Window
             parts.Add("w:" + workspace.Cwd);
             foreach (var session in workspace.Sessions.OrderBy(SessionRank).ThenByDescending(s => s.UpdatedAt))
             {
-                parts.Add($"{session.File}|{session.Caption}|{session.Detail}");
+                parts.Add($"{session.File}|{session.Caption}|{session.Detail}|{Sessions.IsArchived(session.File)}");
             }
         }
         foreach (var key in Terminal.OpenKeys())
         {
             parts.Add($"t:{key}:{Terminal.IsStarting(key)}:{Terminal.IsOpen(key)}:{Terminal.IsWorking(key)}");
         }
+        parts.AddRange(Terminal.ExternalSignatureParts());
         return string.Join("\n", parts);
     }
 
@@ -742,73 +804,142 @@ public partial class MainWindow : Window
         var temporary = Terminal.PendingTerminals();
         var pendings = temporary.Where(item => item.Kind == TerminalKind.Session).ToList();
         TerminalList.ItemsSource = temporary.Where(item => item.Kind != TerminalKind.Session).Select(ToPendingVm).ToList();
-        var displayIds = ShortIds(_loaded);
+        var orderedWorkspaces = OrderedWorkspaces();
+        var displayIds = ShortIds(orderedWorkspaces);
+        var archivedTotal = orderedWorkspaces.SelectMany(w => w.Sessions).Count(s => Sessions.IsArchived(s.File));
+        ArchivedToggleText.Text = archivedTotal > 0 ? $"已归档 {archivedTotal}" : "已归档";
+        WorkspaceSectionTitle.Text = _showArchived ? "已归档" : "工作区";
+        ShowArchivedToggle.IsChecked = _showArchived;
+
         var workspaces = new List<WorkspaceVm>();
+        var remainingArchived = 0;
 
-        foreach (var workspace in OrderedWorkspaces())
+        if (_showArchived)
         {
-            var wsMatch = query.Length == 0
-                || workspace.Name.Contains(query, StringComparison.OrdinalIgnoreCase)
-                || workspace.Cwd.Contains(query, StringComparison.OrdinalIgnoreCase);
-
-            var wsPendings = pendings
-                .Where(p => string.Equals(p.Cwd, workspace.Cwd, StringComparison.OrdinalIgnoreCase))
-                .Select(ToPendingVm)
-                .ToList();
-
-            var orderedSessions = workspace.Sessions
-                .OrderBy(SessionRank)
-                .ThenByDescending(s => s.UpdatedAt)
-                .ToList();
-
-            var sessions = new List<SessionVm>();
-            if (wsMatch) sessions.AddRange(wsPendings);
-            foreach (var session in orderedSessions)
+            var matched = new List<(WorkspaceItem Workspace, SessionItem Session)>();
+            foreach (var workspace in orderedWorkspaces)
             {
-                if (string.Equals(session.File, _activeFile, StringComparison.OrdinalIgnoreCase))
+                var wsMatch = query.Length == 0
+                    || workspace.Name.Contains(query, StringComparison.OrdinalIgnoreCase)
+                    || workspace.Cwd.Contains(query, StringComparison.OrdinalIgnoreCase);
+
+                foreach (var session in workspace.Sessions)
                 {
-                    TitleText.Text = session.Caption;
+                    if (string.Equals(session.File, _activeFile, StringComparison.OrdinalIgnoreCase))
+                        TitleText.Text = session.Caption;
+                    if (!Sessions.IsArchived(session.File)) continue;
+                    if (!wsMatch && !Matches(session, query)) continue;
+                    matched.Add((workspace, session));
                 }
-                if (!wsMatch && !Matches(session, query)) continue;
-                sessions.Add(ToVm(session, displayIds));
             }
 
-            if (query.Length > 0 && !wsMatch && sessions.Count == 0) continue;
+            matched.Sort((a, b) => b.Session.UpdatedAt.CompareTo(a.Session.UpdatedAt));
+            remainingArchived = Math.Max(0, matched.Count - _archivedLimit);
+            var page = matched.Take(_archivedLimit).ToList();
 
-            var expanded = !_collapsed.Contains(workspace.Cwd);
-            var hasActiveChild = sessions.Any(s => s.Active);
-            var runCount = workspace.Sessions.Count(s => Terminal.IsWorking(s.File))
-                           + pendings.Count(p => string.Equals(p.Cwd, workspace.Cwd, StringComparison.OrdinalIgnoreCase) && Terminal.IsWorking(p.Key));
-            var openCount = workspace.Sessions.Count(s => Terminal.IsOpen(s.File) || Terminal.IsStarting(s.File)) + wsPendings.Count;
-            workspaces.Add(new WorkspaceVm
+            foreach (var group in page.GroupBy(x => x.Workspace.Cwd, StringComparer.OrdinalIgnoreCase))
             {
-                Cwd = workspace.Cwd,
-                Name = workspace.Name,
-                ChevronGeometry = expanded ? ChevronExpanded : ChevronCollapsed,
-                Counts = new CountsVm
+                var ws = group.First().Workspace;
+                var sessions = group.Select(x => ToVm(x.Session, displayIds)).ToList();
+                var runCount = group.Count(x => Terminal.IsWorking(x.Session.File));
+                var openCount = group.Count(x => Terminal.IsOpen(x.Session.File) || Terminal.IsStarting(x.Session.File) || Terminal.HasExternalLive(x.Session.File));
+                workspaces.Add(new WorkspaceVm
                 {
-                    Run = runCount.ToString(CultureInfo.InvariantCulture),
-                    Open = openCount.ToString(CultureInfo.InvariantCulture),
-                },
-                Active = string.Equals(workspace.Cwd, _activeCwd, StringComparison.OrdinalIgnoreCase) && (!expanded || !hasActiveChild),
-                Expanded = expanded,
-                Sessions = sessions,
-            });
+                    Cwd = ws.Cwd,
+                    Name = ws.Name,
+                    ChevronGeometry = ChevronExpanded,
+                    Counts = new CountsVm
+                    {
+                        Run = runCount.ToString(CultureInfo.InvariantCulture),
+                        Open = openCount.ToString(CultureInfo.InvariantCulture),
+                    },
+                    Active = false,
+                    Expanded = true,
+                    Sessions = sessions,
+                });
+            }
+        }
+        else
+        {
+            foreach (var workspace in orderedWorkspaces)
+            {
+                var wsMatch = query.Length == 0
+                    || workspace.Name.Contains(query, StringComparison.OrdinalIgnoreCase)
+                    || workspace.Cwd.Contains(query, StringComparison.OrdinalIgnoreCase);
+
+                var wsPendings = pendings
+                    .Where(p => string.Equals(p.Cwd, workspace.Cwd, StringComparison.OrdinalIgnoreCase))
+                    .Select(ToPendingVm)
+                    .ToList();
+
+                var viewSessions = workspace.Sessions
+                    .Where(s => !Sessions.IsArchived(s.File))
+                    .OrderBy(SessionRank)
+                    .ThenByDescending(s => s.UpdatedAt)
+                    .ToList();
+
+                foreach (var session in workspace.Sessions)
+                {
+                    if (string.Equals(session.File, _activeFile, StringComparison.OrdinalIgnoreCase))
+                        TitleText.Text = session.Caption;
+                }
+
+                var sessions = new List<SessionVm>();
+                if (wsMatch) sessions.AddRange(wsPendings);
+                foreach (var session in viewSessions)
+                {
+                    if (!wsMatch && !Matches(session, query)) continue;
+                    sessions.Add(ToVm(session, displayIds));
+                }
+
+                if (sessions.Count == 0 && wsPendings.Count == 0) continue;
+
+                var expanded = !_collapsed.Contains(workspace.Cwd);
+                var hasActiveChild = sessions.Any(s => s.Active);
+                var runCount = viewSessions.Count(s => Terminal.IsWorking(s.File))
+                               + pendings.Count(p => string.Equals(p.Cwd, workspace.Cwd, StringComparison.OrdinalIgnoreCase) && Terminal.IsWorking(p.Key));
+                var openCount = viewSessions.Count(s => Terminal.IsOpen(s.File) || Terminal.IsStarting(s.File) || Terminal.HasExternalLive(s.File)) + wsPendings.Count;
+                workspaces.Add(new WorkspaceVm
+                {
+                    Cwd = workspace.Cwd,
+                    Name = workspace.Name,
+                    ChevronGeometry = expanded ? ChevronExpanded : ChevronCollapsed,
+                    Counts = new CountsVm
+                    {
+                        Run = runCount.ToString(CultureInfo.InvariantCulture),
+                        Open = openCount.ToString(CultureInfo.InvariantCulture),
+                    },
+                    Active = string.Equals(workspace.Cwd, _activeCwd, StringComparison.OrdinalIgnoreCase) && (!expanded || !hasActiveChild),
+                    Expanded = expanded,
+                    Sessions = sessions,
+                });
+            }
         }
 
-        if (_activeCwd is null && _activeKey is null && workspaces.Count > 0)
+        if (!_showArchived && _activeCwd is null && _activeKey is null && workspaces.Count > 0)
         {
             workspaces[0].Active = true;
             _activeCwd = workspaces[0].Cwd;
         }
 
+        ArchivedEmptyHint.Visibility = _showArchived && workspaces.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (_showArchived && remainingArchived > 0)
+        {
+            var shown = Math.Min(_archivedLimit, archivedTotal);
+            LoadMoreArchivedButton.Content = $"加载更多已归档（已显示 {shown} / {shown + remainingArchived}）";
+            LoadMoreArchivedButton.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            LoadMoreArchivedButton.Visibility = Visibility.Collapsed;
+        }
         WorkspaceList.ItemsSource = workspaces;
     }
 
     private int SessionRank(SessionItem session)
     {
         if (Terminal.IsWorking(session.File)) return 0;
-        if (Terminal.IsOpen(session.File) || Terminal.IsStarting(session.File)) return 1;
+        if (Terminal.IsOpen(session.File) || Terminal.IsStarting(session.File) || Terminal.HasExternalLive(session.File)) return 1;
         return 2;
     }
 
@@ -856,20 +987,31 @@ public partial class MainWindow : Window
             .Distinct(StringComparer.Ordinal)
             .ToList();
 
-        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        var suffixCounts = new Dictionary<string, int>(ids.Count, StringComparer.Ordinal);
+        foreach (var id in ids)
+        {
+            var len = Math.Min(8, id.Length);
+            var key = id[^len..];
+            suffixCounts[key] = suffixCounts.GetValueOrDefault(key) + 1;
+        }
+
+        var map = new Dictionary<string, string>(ids.Count, StringComparer.Ordinal);
         foreach (var id in ids)
         {
             var length = Math.Min(8, id.Length);
-            while (length < id.Length && length < 13
-                   && ids.Any(other => other != id && other.EndsWith(id[^length..], StringComparison.Ordinal)))
-            {
-                length += 1;
-            }
             var text = id[^length..];
-            // 13 位还撞（同一毫秒建的两个会话）就拿前缀补一下，保证界面上不会出现两行一样的 id
-            if (ids.Any(other => other != id && other.EndsWith(text, StringComparison.Ordinal)))
+            if (suffixCounts.GetValueOrDefault(text) > 1)
             {
-                text = (id.Length > 4 ? id[..4] : "") + "…" + text;
+                while (length < id.Length && length < 13
+                       && ids.Any(other => other != id && other.EndsWith(id[^length..], StringComparison.Ordinal)))
+                {
+                    length += 1;
+                }
+                text = id[^length..];
+                if (ids.Any(other => other != id && other.EndsWith(text, StringComparison.Ordinal)))
+                {
+                    text = (id.Length > 4 ? id[..4] : "") + "…" + text;
+                }
             }
             map[id] = text;
         }
@@ -897,16 +1039,25 @@ public partial class MainWindow : Window
 
         var starting = Terminal.IsStarting(session.File);
         var open = Terminal.IsOpen(session.File);
-        var since = open ? Terminal.WorkingSince(session.File) : null;
+        var external = Terminal.ExternalTermsFor(session.File);
+        var orphanWorking = external.Any(e => e.WorkingSince is not null);
+        var since = Terminal.WorkingSince(session.File);
         vm.Status = starting ? SessionStatus.Starting
             : since is not null ? SessionStatus.Working
-            : open ? SessionStatus.Idle : SessionStatus.Closed;
+            : (open || external.Count > 0) ? SessionStatus.Idle : SessionStatus.Closed;
+        vm.HasOrphanWorking = orphanWorking;
         vm.Caption = session.Caption;
         var shortId = ShortIdFor(session, displayIds);
         var summary = string.IsNullOrWhiteSpace(session.Detail) ? "" : $"\n\n首句  {session.Detail}";
-        vm.TooltipText = $"{session.Caption}\n会话 ID  {shortId} · {vm.StateTip}{summary}\n\n工作目录  {session.Cwd}\n会话文件  {session.File}";
+        var externalHint = external.Count == 0
+            ? ""
+            : "\n\n⚠ 异常终端（后台无窗口孤儿 Pi 仍在工作）："
+              + string.Join("，", external.Select(e => $"{e.Tag[..8]} (PID {e.Pid} · {(e.WorkingSince is not null ? "工作中" : "空闲")})"))
+              + "\n该终端已脱离 PiDesk 窗口托管；任务结束后会自动清理，或点击右侧停止按钮立即终止。";
+        vm.TooltipText = $"{session.Caption}\n会话 ID  {shortId} · {vm.StateTip}{summary}{externalHint}\n\n工作目录  {session.Cwd}\n会话文件  {session.File}";
         vm.UpdatedAt = session.UpdatedAt;
         vm.WorkingSince = since;
+        vm.Archived = Sessions.IsArchived(session.File);
         vm.Active = string.Equals(session.File, _activeFile, StringComparison.OrdinalIgnoreCase);
         return vm;
     }
@@ -1004,7 +1155,8 @@ public partial class MainWindow : Window
     private void OnFilterChanged(object sender, TextChangedEventArgs e)
     {
         UpdatePlaceholder();
-        Reload(force: true);
+        _archivedLimit = 50;
+        RenderCurrent();
     }
 
     private void UpdatePlaceholder()
@@ -1224,23 +1376,51 @@ public partial class MainWindow : Window
         Reload(force: true);
     }
 
+    private void OnToggleArchivedView(object sender, RoutedEventArgs e)
+    {
+        _showArchived = ShowArchivedToggle.IsChecked == true;
+        _archivedLimit = 50;
+        RenderCurrent();
+        ListScroll.ScrollToTop();
+    }
+
+    private void OnLoadMoreArchived(object sender, RoutedEventArgs e)
+    {
+        _archivedLimit += 100;
+        RenderCurrent();
+    }
+
     private void OnPruneClick(object sender, RoutedEventArgs e)
     {
-        const int days = 14;
-        var answer = MessageBox.Show(
-            this,
-            $"把这台机器上 {days} 天前就没再动过的会话全部清掉？\n\n不会直接删除，会移到 sessions-trash 目录，需要时可以拷回来。",
-            "清理会话",
-            MessageBoxButton.OKCancel,
-            MessageBoxImage.Question);
-        if (answer != MessageBoxResult.OK) return;
+        var openFiles = Terminal.OpenSessionFiles();
+        var dialog = new BatchSessionDialog(_loaded, openFiles) { Owner = this };
+        if (dialog.ShowDialog() != true || dialog.SelectedTargets.Count == 0) return;
 
-        var (moved, trashDir) = Sessions.Prune(days, Terminal.OpenSessionFiles());
-        _vms.Clear();
-        Reload(force: true);
-        if (_activeKey is null)
+        if (dialog.IsPermanentDelete)
         {
-            ShowHint($"已清理 {moved} 个会话，移到 {trashDir}");
+            var (deleted, failed) = Sessions.DeleteManyPermanently(dialog.SelectedTargets);
+            foreach (var target in dialog.SelectedTargets)
+            {
+                _vms.Remove(target.File);
+                if (string.Equals(_activeFile, target.File, StringComparison.OrdinalIgnoreCase))
+                {
+                    _activeKey = null;
+                    _activeFile = null;
+                    SetHeader("未打开会话", "");
+                }
+            }
+            Reload(force: true);
+            var msg = failed > 0
+                ? $"已永久删除 {deleted} 个旧会话，{failed} 个删除失败。"
+                : $"已永久删除 {deleted} 个 {dialog.SelectedDays} 天前的会话文件。";
+            if (_activeKey is null) ShowHint(msg);
+        }
+        else
+        {
+            var archived = Sessions.ArchiveMany(dialog.SelectedTargets);
+            RenderCurrent();
+            if (_activeKey is null)
+                ShowHint($"已归档 {archived} 个 {dialog.SelectedDays} 天前的会话（可在「已归档」中查看）。");
         }
     }
 
@@ -1475,7 +1655,7 @@ public partial class MainWindow : Window
         if (sender is not FrameworkElement { DataContext: WorkspaceVm workspace }) return;
         _activeCwd = workspace.Cwd;
         if (!_collapsed.Remove(workspace.Cwd)) _collapsed.Add(workspace.Cwd);
-        Reload(force: true);
+        RenderCurrent();
     }
 
     private void OnWorkspaceShell(object sender, RoutedEventArgs e)
@@ -1513,6 +1693,24 @@ public partial class MainWindow : Window
 
     private void CloseSession(SessionVm session)
     {
+        var tracked = Terminal.IsOpen(session.Key) || Terminal.IsStarting(session.Key);
+        if (!tracked && session.File is { } extFile)
+        {
+            var externals = Terminal.ExternalTermsFor(extFile);
+            if (externals.Count > 0)
+            {
+                var detail = string.Join("\n", externals.Select(e => $"• tag {e.Tag[..8]}（PID {e.Pid}，{(e.WorkingSince is not null ? "工作中" : "空闲")}）"));
+                var warnText = externals.Any(e => e.WorkingSince is not null)
+                    ? $"该会话存在正在工作的后台未托管 Pi 进程：\n{detail}\n\n强行终止会打断正在执行的任务，确定要终止吗？"
+                    : $"该会话存在后台未托管 Pi 进程（无嵌入窗口）：\n{detail}\n\n确定要终止这些后台进程吗？";
+                if (MessageBox.Show(this, warnText, "终止后台未托管 Pi", MessageBoxButton.OKCancel, MessageBoxImage.Warning) == MessageBoxResult.OK)
+                {
+                    Terminal.TerminateExternalFor(extFile);
+                    Reload(force: true);
+                }
+                return;
+            }
+        }
         Terminal.CloseKey(session.Key);
         if (string.Equals(_activeKey, session.Key, StringComparison.OrdinalIgnoreCase)
             || (session.File is not null && string.Equals(_activeFile, session.File, StringComparison.OrdinalIgnoreCase)))
@@ -1525,41 +1723,74 @@ public partial class MainWindow : Window
         Reload(force: true);
     }
 
+    private void OnSessionContextMenuOpened(object sender, RoutedEventArgs e)
+    {
+        if (sender is not ContextMenu { PlacementTarget: FrameworkElement { DataContext: SessionVm session } } menu) return;
+        foreach (var item in menu.Items)
+        {
+            if (item is MenuItem { Tag: "ToggleArchive" } mi)
+            {
+                mi.Header = session.Archived ? "取消归档" : "归档会话";
+                break;
+            }
+        }
+    }
+
     private void OnSessionArchiveClick(object sender, RoutedEventArgs e)
     {
         if (sender is not FrameworkElement { DataContext: SessionVm session }) return;
         e.Handled = true;
-        ArchiveSession(session);
+        ToggleArchiveSession(session);
     }
 
-    private void ArchiveSession(SessionVm session)
+    private void ToggleArchiveSession(SessionVm session)
     {
         if (session.File is not { } file)
         {
             CloseSession(session);
             return;
         }
-        if (Terminal.IsOpen(file) || Terminal.IsStarting(file))
+        var nextArchived = !Sessions.IsArchived(file);
+        Sessions.SetArchived(file, nextArchived, session.UpdatedAt);
+        Reload(force: true);
+    }
+
+    private void DeleteSessionPermanently(SessionVm session)
+    {
+        if (session.File is not { } file)
         {
-            ShowHint("这个会话的终端还开着，先关掉再归档。");
+            CloseSession(session);
             return;
         }
+        if (Terminal.IsOpen(file) || Terminal.IsStarting(file) || Terminal.HasExternalLive(file))
+        {
+            MessageBox.Show(this, "该会话仍有正在运行的 Pi 终端或后台进程，请先关闭后再永久删除。", "无法删除", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        var answer = MessageBox.Show(
+            this,
+            $"确定要永久删除会话「{session.Caption}」吗？\n\n磁盘文件将被直接删除，此操作无法撤销：\n{file}",
+            "永久删除会话",
+            MessageBoxButton.OKCancel,
+            MessageBoxImage.Warning);
+        if (answer != MessageBoxResult.OK) return;
+
         try
         {
-            Sessions.Archive(file);
+            Sessions.DeletePermanently(file);
             _vms.Remove(file);
             if (string.Equals(_activeFile, file, StringComparison.OrdinalIgnoreCase))
             {
                 _activeKey = null;
                 _activeFile = null;
                 SetHeader("未打开会话", "");
-                ShowHint("会话已归档到 sessions-trash。");
+                ShowHint("会话已永久删除。");
             }
             Reload(force: true);
         }
         catch (Exception error)
         {
-            MessageBox.Show(this, $"归档失败：{error.Message}", "Pi 面板", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(this, $"删除失败：{error.Message}", "Pi 面板", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 
@@ -1602,7 +1833,13 @@ public partial class MainWindow : Window
     private void OnSessionMenuArchive(object sender, RoutedEventArgs e)
     {
         if (MenuSession(sender) is not { } session) return;
-        ArchiveSession(session);
+        ToggleArchiveSession(session);
+    }
+
+    private void OnSessionMenuDelete(object sender, RoutedEventArgs e)
+    {
+        if (MenuSession(sender) is not { } session) return;
+        DeleteSessionPermanently(session);
     }
 
     private void OnSessionMenuCopyPath(object sender, RoutedEventArgs e)
@@ -1622,6 +1859,27 @@ public partial class MainWindow : Window
 
     private void OpenTerminal(string? sessionFile, string cwd, string title)
     {
+        if (sessionFile is not null && !Terminal.IsOpen(sessionFile) && !Terminal.IsStarting(sessionFile))
+        {
+            var externals = Terminal.ExternalTermsFor(sessionFile);
+            if (externals.Count > 0)
+            {
+                var busy = externals.Where(e => e.WorkingSince is not null).ToList();
+                if (busy.Count > 0)
+                {
+                    var desc = string.Join("\n", busy.Select(e => $"• tag {e.Tag[..8]}（PID {e.Pid}，工作中）"));
+                    var answer = MessageBox.Show(
+                        this,
+                        $"该会话存在正在后台工作的未托管 Pi 进程（无嵌入窗口）：\n{desc}\n\n是否先终止后台进程并在当前窗口重新打开？\n（选「否」则保持后台继续运行）",
+                        "后台会话正在工作",
+                        MessageBoxButton.YesNo,
+                        MessageBoxImage.Question);
+                    if (answer != MessageBoxResult.Yes) return;
+                }
+                // 空闲的后台无窗口孤儿进程直接清理接管，不再弹出阻断警告。
+                Terminal.TerminateExternalFor(sessionFile);
+            }
+        }
         var key = Terminal.OpenSession(sessionFile, cwd);
         if (key.Length == 0) return;
         EmptyHintOverlay.Visibility = Visibility.Collapsed;

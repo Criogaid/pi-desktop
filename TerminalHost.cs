@@ -15,8 +15,12 @@ namespace PiDesk;
 internal static class Native
 {
     public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+    public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+    public const int DWMWA_BORDER_COLOR = 34;
     public const int DWMWA_CAPTION_COLOR = 35;
     public const int DWMWA_TEXT_COLOR = 36;
+    public const int DWMWCP_DONOTROUND = 1;
+    public const int DWMWCP_ROUND = 2;
     public const int WS_CHILD = 0x40000000;
     public const int WS_VISIBLE = 0x10000000;
     public const int WS_CLIPCHILDREN = 0x02000000;
@@ -35,6 +39,7 @@ internal static class Native
     public const uint SWP_SHOWWINDOW = 0x0040;
     public const uint SWP_HIDEWINDOW = 0x0080;
     public const uint GA_ROOT = 2;
+    public const uint GW_OWNER = 4;
     public const uint GW_CHILD = 5;
     public const uint WM_ACTIVATE = 0x0006;
     public const int WA_ACTIVE = 1;
@@ -124,6 +129,9 @@ internal enum TerminalKind { Session, Shell, Update, Check }
 
 internal sealed record PendingTerminalInfo(string Key, string Cwd, TerminalKind Kind, DateTime StartedAt, bool Starting, bool Working);
 
+internal sealed record ExternalTermInfo(
+    string Tag, int Pid, string File, string? Cwd, string? SessionId, string? SessionName, DateTime? WorkingSince);
+
 internal sealed record RestartTarget(string Key, string Cwd, TerminalKind Kind, string? SessionFile, bool WasActive);
 
 internal sealed record DetachedTerminal(
@@ -209,6 +217,8 @@ internal sealed class TerminalWindow
     public DateTime? VisibleSince { get; set; }
     public string? WaitForCloseTag { get; set; }
     public bool NeedsInitialFocus { get; set; }
+    public bool PreserveBackground { get; set; }
+    public IntPtr PreviousForeground { get; set; }
     public bool CloseSent { get; set; }
     public bool Exited => Handle != IntPtr.Zero && !Native.IsWindow(Handle);
     public int? LaunchExitCode => _launcher is { HasExited: true } proc ? proc.ExitCode : null;
@@ -295,6 +305,10 @@ internal sealed class TerminalWindow
         return IsDetachedWtWindow(found, expectedTitle) ? found : IntPtr.Zero;
     }
 
+    public static bool IsPiDeskTerminalWindow(IntPtr hwnd) =>
+        hwnd != IntPtr.Zero && Native.IsWindow(hwnd) && IsWindowsTerminalWindow(hwnd)
+        && ReadWindowTitle(hwnd).StartsWith("PiDesk:", StringComparison.Ordinal);
+
     private static bool IsDetachedWtWindow(IntPtr hwnd, string expectedTitle)
     {
         if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd)) return false;
@@ -361,7 +375,10 @@ internal sealed class TerminalHost : HwndHost
 
     public bool CloseAllOnExit { get; set; }
     private readonly Dictionary<string, TerminalWindow> _windows = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<ExternalTermInfo>> _externalByFile = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, CachedTermFile> _termFileCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _warnedDuplicates = new(StringComparer.OrdinalIgnoreCase);
+    private DateTime _lastExternalScanUtc = DateTime.MinValue;
     private readonly List<TerminalWindow> _closing = new();
     private readonly DispatcherTimer _attachTimer = new() { Interval = TimeSpan.FromMilliseconds(80) };
     private readonly DispatcherTimer _alignmentTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
@@ -369,6 +386,7 @@ internal sealed class TerminalHost : HwndHost
     private TerminalWindow? _active;
     private bool _hostMinimized;
     private IntPtr _surface;
+    private IntPtr _lastExternalForeground;
     private string _lastStateJson = "";
 
     public event Action<string, string>? SessionRebound;
@@ -429,7 +447,11 @@ internal sealed class TerminalHost : HwndHost
                         FailStart(window, "旧终端仍在关闭。请关闭旧终端后再打开会话。");
                     continue;
                 }
-                try { window.Start(); }
+                try
+                {
+                    CaptureLaunchForeground(window);
+                    window.Start();
+                }
                 catch (Exception error) when (error is IOException or InvalidOperationException or Win32Exception)
                 {
                     FailStart(window, error.Message);
@@ -463,18 +485,29 @@ internal sealed class TerminalHost : HwndHost
                 EmbedHandle(window, hwnd);
                 window.NeedsInitialFocus = true;
                 window.ReleaseLauncher();
+                var root = Native.GetAncestor(_surface, Native.GA_ROOT);
+                var shouldForegroundHost = !window.PreserveBackground || ReferenceEquals(_active, window);
                 if (hadForeground)
                 {
-                    var root = Native.GetAncestor(_surface, Native.GA_ROOT);
                     var fg = Native.GetForegroundWindow();
-                    if (root != IntPtr.Zero && (fg == IntPtr.Zero || fg == hwnd))
-                        Native.SetForegroundWindow(root);
+                    if (shouldForegroundHost)
+                    {
+                        if (root != IntPtr.Zero && (fg == IntPtr.Zero || fg == hwnd))
+                            Native.SetForegroundWindow(root);
+                    }
+                    else if (window.PreviousForeground != IntPtr.Zero
+                        && window.PreviousForeground != root
+                        && Native.IsWindow(window.PreviousForeground)
+                        && (fg == IntPtr.Zero || fg == hwnd || fg == root))
+                    {
+                        Native.SetForegroundWindow(window.PreviousForeground);
+                    }
                 }
                 if (ReferenceEquals(_active, window))
                 {
                     ShowActive();
                 }
-                else if (hadForeground && _active is { Handle: var activeHwnd } && activeHwnd != IntPtr.Zero)
+                else if (shouldForegroundHost && hadForeground && _active is { Handle: var activeHwnd } && activeHwnd != IntPtr.Zero)
                 {
                     FocusActiveTerminal(sendActivate: true, out _);
                 }
@@ -659,11 +692,46 @@ internal sealed class TerminalHost : HwndHost
         || (window.SessionFile is not null && _closing.Any(w =>
             !w.Exited && string.Equals(w.SessionFile, window.SessionFile, StringComparison.OrdinalIgnoreCase)));
 
+    private void CaptureLaunchForeground(TerminalWindow window)
+    {
+        if (!window.PreserveBackground)
+        {
+            window.PreviousForeground = IntPtr.Zero;
+            return;
+        }
+        var root = _surface != IntPtr.Zero ? Native.GetAncestor(_surface, Native.GA_ROOT) : IntPtr.Zero;
+        var fg = Native.GetForegroundWindow();
+        if (fg != IntPtr.Zero && root != IntPtr.Zero && (fg == root || Native.IsChild(root, fg)))
+        {
+            // 启动前用户本来就在 PiDesk 前台，嵌入后保持 PiDesk 焦点即可。
+            window.PreserveBackground = false;
+            window.PreviousForeground = IntPtr.Zero;
+            return;
+        }
+        if (fg != IntPtr.Zero && !TerminalWindow.IsPiDeskTerminalWindow(fg))
+        {
+            _lastExternalForeground = fg;
+            window.PreviousForeground = fg;
+            return;
+        }
+        if (_lastExternalForeground != IntPtr.Zero
+            && _lastExternalForeground != root
+            && Native.IsWindow(_lastExternalForeground))
+        {
+            window.PreviousForeground = _lastExternalForeground;
+        }
+    }
+
     private string OpenWindow(TerminalWindow window, bool activate = true)
     {
+        window.PreserveBackground = !activate;
         try
         {
-            if (!IsClosing(window)) window.Start();
+            if (!IsClosing(window))
+            {
+                CaptureLaunchForeground(window);
+                window.Start();
+            }
         }
         catch (Exception error) when (error is IOException or InvalidOperationException or Win32Exception)
         {
@@ -793,25 +861,39 @@ internal sealed class TerminalHost : HwndHost
             SessionRebound?.Invoke(oldKey, file);
             TerminalWindow.Log($"标签绑定 tag={window.Tag} session={file}");
         }
+        ScanExternalTerms(force: true);
         CheckDuplicates();
         PublishState();
     }
 
-    private sealed record TermStatus(string? File, DateTime? WorkingSince);
+    private sealed record TermStatus(string? File, string? Cwd, string? SessionId, string? SessionName, DateTime? WorkingSince, int? Pid, bool Alive);
+
+    private sealed record CachedTermFile(long Length, DateTime LastWriteTimeUtc, TermStatus? Status, bool KnownDead);
 
     internal static string TermStatusPath(string tag) => Path.Combine(TermsDir, tag + ".wt.json");
 
-    private static TermStatus? ReadTermStatus(string tag)
+    private static TermStatus? ReadTermStatus(string tag) => ReadTermStatusFile(TermStatusPath(tag));
+
+    private static TermStatus? ReadTermStatusFile(string path)
     {
         try
         {
-            using var doc = JsonDocument.Parse(File.ReadAllText(TermStatusPath(tag)));
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
             var root = doc.RootElement;
             var file = root.TryGetProperty("file", out var fileValue) && fileValue.ValueKind == JsonValueKind.String
-                && fileValue.GetString() is { Length: > 0 } path ? Path.GetFullPath(path) : null;
+                && fileValue.GetString() is { Length: > 0 } filePath ? Path.GetFullPath(filePath) : null;
+            var cwd = root.TryGetProperty("cwd", out var cwdValue) && cwdValue.ValueKind == JsonValueKind.String
+                && cwdValue.GetString() is { Length: > 0 } cwdPath ? cwdPath : null;
+            var sessionId = root.TryGetProperty("sessionId", out var idValue) && idValue.ValueKind == JsonValueKind.String
+                && idValue.GetString() is { Length: > 0 } sid ? sid : null;
+            var sessionName = root.TryGetProperty("sessionName", out var nameValue) && nameValue.ValueKind == JsonValueKind.String
+                && nameValue.GetString() is { Length: > 0 } sname ? sname : null;
             var workingSince = root.TryGetProperty("workingSince", out var started) && started.ValueKind == JsonValueKind.String
                 && started.TryGetDateTimeOffset(out var time) ? (DateTime?)time.LocalDateTime : null;
-            return new TermStatus(file, workingSince);
+            var pid = root.TryGetProperty("pid", out var pidValue) && pidValue.ValueKind == JsonValueKind.Number
+                && pidValue.TryGetInt32(out var parsedPid) && parsedPid > 0 ? parsedPid : (int?)null;
+            var alive = !root.TryGetProperty("alive", out var aliveValue) || aliveValue.ValueKind != JsonValueKind.False;
+            return new TermStatus(file, cwd, sessionId, sessionName, workingSince, pid, alive);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
         {
@@ -819,22 +901,139 @@ internal sealed class TerminalHost : HwndHost
         }
     }
 
+    private static bool IsNodeProcessAlive(int pid)
+    {
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            return !proc.HasExited && string.Equals(proc.ProcessName, "node", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception error) when (error is ArgumentException or InvalidOperationException or Win32Exception)
+        {
+            return false;
+        }
+    }
+
+    private void ScanExternalTerms(bool force = false)
+    {
+        var now = DateTime.UtcNow;
+        if (!force && now - _lastExternalScanUtc < TimeSpan.FromSeconds(1.5)) return;
+        _lastExternalScanUtc = now;
+
+        _externalByFile.Clear();
+        if (!Directory.Exists(TermsDir)) return;
+
+        var trackedTags = _windows.Values
+            .Concat(_closing)
+            .Where(w => !w.Exited)
+            .Select(w => w.Tag)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        IEnumerable<string> paths;
+        try
+        {
+            paths = Directory.EnumerateFiles(TermsDir, "*.wt.json");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return;
+        }
+
+        foreach (var path in paths)
+        {
+            var fileName = Path.GetFileName(path);
+            if (!fileName.EndsWith(".wt.json", StringComparison.OrdinalIgnoreCase)) continue;
+            var tag = fileName[..^".wt.json".Length];
+            if (tag.Length != 32 || trackedTags.Contains(tag)) continue;
+
+            FileInfo info;
+            try
+            {
+                info = new FileInfo(path);
+                if (!info.Exists) continue;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                continue;
+            }
+
+            TermStatus? status;
+            if (_termFileCache.TryGetValue(path, out var cached)
+                && cached.Length == info.Length
+                && cached.LastWriteTimeUtc == info.LastWriteTimeUtc)
+            {
+                if (cached.KnownDead) continue;
+                status = cached.Status;
+            }
+            else
+            {
+                status = ReadTermStatusFile(path);
+                var deadInitially = status is null || !status.Alive || status.Pid is null || string.IsNullOrEmpty(status.File);
+                _termFileCache[path] = new CachedTermFile(info.Length, info.LastWriteTimeUtc, status, deadInitially);
+                if (deadInitially) continue;
+            }
+
+            if (status is null || !status.Alive || status.Pid is not { } pid || string.IsNullOrEmpty(status.File))
+                continue;
+
+            if (!IsNodeProcessAlive(pid))
+            {
+                _termFileCache[path] = new CachedTermFile(info.Length, info.LastWriteTimeUtc, status, KnownDead: true);
+                continue;
+            }
+
+            // 后台无窗口孤儿若处于空闲状态（且已过短暂启动缓冲期），直接自动杀掉，避免僵尸进程残留。
+            if (status.WorkingSince is null && now - info.LastWriteTimeUtc >= TimeSpan.FromSeconds(3))
+            {
+                if (TryKillNodeProcess(pid))
+                {
+                    TerminalWindow.Log($"自动终止空闲后台孤儿 Pi tag={tag} pid={pid} session={status.File}");
+                    _termFileCache[path] = new CachedTermFile(info.Length, info.LastWriteTimeUtc, status, KnownDead: true);
+                    continue;
+                }
+            }
+
+            if (!_externalByFile.TryGetValue(status.File, out var list))
+            {
+                list = new List<ExternalTermInfo>();
+                _externalByFile[status.File] = list;
+            }
+            list.Add(new ExternalTermInfo(tag, pid, status.File, status.Cwd, status.SessionId, status.SessionName, status.WorkingSince));
+        }
+    }
+
     private void CheckDuplicates()
     {
-        var duplicates = _windows.Values
+        var trackedByFile = _windows.Values
             .Where(w => !w.Exited && w.SessionFile is not null)
             .GroupBy(w => w.SessionFile!, StringComparer.OrdinalIgnoreCase)
-            .Where(group => group.Count() > 1)
-            .ToList();
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
 
-        _warnedDuplicates.IntersectWith(duplicates.Select(group => group.Key));
-        foreach (var group in duplicates)
+        var activeDupKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var (file, group) in trackedByFile)
         {
-            if (!_warnedDuplicates.Add(group.Key)) continue;
+            _externalByFile.TryGetValue(file, out var externals);
+            var extCount = externals?.Count ?? 0;
+            if (group.Count <= 1 && extCount == 0) continue;
+
+            activeDupKeys.Add(file);
+            if (!_warnedDuplicates.Add(file)) continue;
+
             var tags = string.Join(",", group.Select(w => w.Tag));
-            TerminalWindow.Log($"重复会话：{group.Key} 上挂着 {group.Count()} 个终端 tag={tags}");
-            Alert?.Invoke("同一个会话开了多个终端（" + Path.GetFileNameWithoutExtension(group.Key) + "）。先关掉多余的终端再继续。");
+            if (extCount > 0)
+            {
+                var extDesc = string.Join(", ", externals!.Select(e => $"{e.Tag[..8]}(PID {e.Pid}{(e.WorkingSince is not null ? "·工作中" : "·空闲")})"));
+                TerminalWindow.Log($"重复会话：{file} 上挂着内嵌终端 tag={tags}，同时后台存在未托管 Pi 进程 {extDesc}");
+            }
+            else
+            {
+                TerminalWindow.Log($"重复会话：{file} 上挂着 {group.Count} 个终端 tag={tags}");
+                Alert?.Invoke("同一个会话开了多个终端（" + Path.GetFileNameWithoutExtension(file) + "）。先关掉多余的终端再继续。");
+            }
         }
+
+        _warnedDuplicates.IntersectWith(activeDupKeys);
     }
 
     public List<PendingTerminalInfo> PendingTerminals() =>
@@ -852,12 +1051,88 @@ internal sealed class TerminalHost : HwndHost
 
     public bool IsWorking(string? key) => WorkingSince(key) is not null;
 
-    public DateTime? WorkingSince(string? key) =>
-        key is not null && _windows.TryGetValue(key, out var window) && !window.Exited ? window.WorkingSince : null;
+    public DateTime? WorkingSince(string? key)
+    {
+        if (key is null) return null;
+        DateTime? earliest = _windows.TryGetValue(key, out var window) && !window.Exited
+            ? window.WorkingSince
+            : null;
+        if (_externalByFile.TryGetValue(key, out var externals))
+        {
+            foreach (var ext in externals)
+            {
+                if (ext.WorkingSince is { } extSince && (earliest is null || extSince < earliest.Value))
+                    earliest = extSince;
+            }
+        }
+        return earliest;
+    }
+
+    public IReadOnlyList<ExternalTermInfo> ExternalTermsFor(string? sessionFile) =>
+        sessionFile is not null && _externalByFile.TryGetValue(sessionFile, out var list)
+            ? list
+            : Array.Empty<ExternalTermInfo>();
+
+    public IReadOnlyList<ExternalTermInfo> AllExternalTerms() =>
+        _externalByFile.Values.SelectMany(list => list).ToList();
+
+    public bool HasExternalLive(string? sessionFile) =>
+        sessionFile is not null && _externalByFile.TryGetValue(sessionFile, out var list) && list.Count > 0;
+
+    public IEnumerable<string> ExternalSignatureParts() =>
+        _externalByFile
+            .OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(pair =>
+            {
+                var summary = string.Join(",", pair.Value.OrderBy(e => e.Tag, StringComparer.OrdinalIgnoreCase)
+                    .Select(e => $"{e.Tag}:{e.Pid}:{e.WorkingSince is not null}"));
+                return $"ext:{pair.Key}:{summary}";
+            });
+
+    private static bool TryKillNodeProcess(int pid)
+    {
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            if (!proc.HasExited && string.Equals(proc.ProcessName, "node", StringComparison.OrdinalIgnoreCase))
+            {
+                proc.Kill(entireProcessTree: true);
+                return true;
+            }
+        }
+        catch (Exception error) when (error is ArgumentException or InvalidOperationException or Win32Exception)
+        {
+            // Already exited or inaccessible.
+        }
+        return false;
+    }
+
+    public bool HasExternalWorking(string? sessionFile) =>
+        sessionFile is not null
+        && _externalByFile.TryGetValue(sessionFile, out var list)
+        && list.Any(e => e.WorkingSince is not null);
+
+    public int TerminateExternalFor(string sessionFile)
+    {
+        if (!_externalByFile.TryGetValue(sessionFile, out var list) || list.Count == 0) return 0;
+        var killed = 0;
+        foreach (var ext in list.ToList())
+        {
+            if (TryKillNodeProcess(ext.Pid))
+            {
+                killed += 1;
+                TerminalWindow.Log($"已终止后台未托管 Pi 进程 tag={ext.Tag} pid={ext.Pid} session={sessionFile}");
+            }
+        }
+        ScanExternalTerms(force: true);
+        return killed;
+    }
 
     public HashSet<string> OpenSessionFiles() =>
         _windows.Values.Concat(_closing).Where(w => w.SessionFile is not null && !w.Exited)
-            .Select(w => w.SessionFile!).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            .Select(w => w.SessionFile!)
+            .Concat(_externalByFile.Keys)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
     public RebuildSession[] CaptureRebuildSessions() =>
         _windows.Values.Where(window => !window.Exited && File.Exists(window.SessionFile))
@@ -939,20 +1214,33 @@ internal sealed class TerminalHost : HwndHost
                 if (window.Container != IntPtr.Zero)
                     Native.SetWindowPos(window.Container, IntPtr.Zero, 0, 0, 0, 0, hideFlags);
 
+                // 先趁 WS_CHILD 状态脱离父容器，再恢复顶层样式，避免 cross-process 所有者关系牵连销毁 WT 窗口。
+                for (var attempt = 0; attempt < 3 && Native.GetParent(hwnd) != IntPtr.Zero; attempt++)
+                {
+                    Native.SetParent(hwnd, IntPtr.Zero);
+                    if (Native.GetParent(hwnd) != IntPtr.Zero) Thread.Sleep(30);
+                }
+
                 var exStyle = (Native.GetWindowLong(hwnd, Native.GWL_EXSTYLE) & ~Native.WS_EX_APPWINDOW) | Native.WS_EX_TOOLWINDOW;
                 Native.SetWindowLong(hwnd, Native.GWL_EXSTYLE, exStyle);
 
                 var style = (Native.GetWindowLong(hwnd, Native.GWL_STYLE) & ~(Native.WS_CHILD | Native.WS_VISIBLE)) | Native.WS_POPUP;
                 Native.SetWindowLong(hwnd, Native.GWL_STYLE, style);
 
-                Native.SetParent(hwnd, IntPtr.Zero);
                 Native.SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0,
                     Native.SWP_NOSIZE | Native.SWP_NOMOVE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_FRAMECHANGED | Native.SWP_HIDEWINDOW);
 
                 if (window.Container != IntPtr.Zero)
                 {
-                    Native.DestroyWindow(window.Container);
-                    window.Container = IntPtr.Zero;
+                    if (Native.GetParent(hwnd) == IntPtr.Zero && Native.GetWindow(hwnd, Native.GW_OWNER) == IntPtr.Zero)
+                    {
+                        Native.DestroyWindow(window.Container);
+                        window.Container = IntPtr.Zero;
+                    }
+                    else
+                    {
+                        TerminalWindow.Log($"警告：脱离后 WT 仍关联容器，跳过 DestroyWindow 避免误毁 tag={window.Tag} hwnd=0x{hwnd:X}");
+                    }
                 }
                 window.ReleaseLauncher();
                 detached.Add(new DetachedTerminal(

@@ -49,9 +49,15 @@ public static class Sessions
     private static readonly string NamesPath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PiDesk", "session-names.json");
 
+    private static readonly string ArchivedPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PiDesk", "archived-sessions.json");
+
     private static readonly Dictionary<string, string> Names = LoadNames();
+    private static readonly Dictionary<string, DateTime> Archived = LoadArchived();
     private static readonly HashSet<string> ScannedNames = new(StringComparer.OrdinalIgnoreCase);
     private static bool _namesDirty;
+    private static bool _archivedDirty;
+    private static bool _legacyTrashMigrated;
 
     public static string AgentDir => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".pi", "agent");
@@ -65,6 +71,7 @@ public static class Sessions
 
     private static List<WorkspaceItem> LoadCore()
     {
+        MigrateLegacyTrashOnce();
         var byDir = new Dictionary<string, WorkspaceItem>(StringComparer.OrdinalIgnoreCase);
         if (!Directory.Exists(Root)) return new List<WorkspaceItem>();
 
@@ -101,6 +108,7 @@ public static class Sessions
                 }
 
                 if (item is null) continue;
+                AutoUnarchiveIfNewMessage(item);
                 if (!byDir.TryGetValue(item.Cwd, out var workspace))
                 {
                     workspace = new WorkspaceItem { Cwd = item.Cwd, Name = FolderName(item.Cwd) };
@@ -111,6 +119,7 @@ public static class Sessions
         }
 
         FlushNames();
+        FlushArchived();
 
         var list = byDir.Values.ToList();
         foreach (var workspace in list)
@@ -121,52 +130,313 @@ public static class Sessions
         return list;
     }
 
-    public static bool Archive(string file)
+    public static bool IsArchived(string? file)
+    {
+        if (string.IsNullOrEmpty(file)) return false;
+        lock (Sync) return Archived.ContainsKey(file);
+    }
+
+    public static void SetArchived(string file, bool archived, DateTime? sessionUpdatedAt = null)
     {
         lock (Sync)
         {
-            if (!File.Exists(file)) return false;
-            var stamp = DateTime.UtcNow.ToString("yyyy-MM-ddTHH-mm-ss-fffZ");
-            var trashDir = Path.Combine(AgentDir, "sessions-trash", stamp);
-            Directory.CreateDirectory(trashDir);
-            File.Move(file, Path.Combine(trashDir, Path.GetFileName(file)), overwrite: true);
-            Cache.Remove(file);
-            return true;
+            if (archived)
+            {
+                var baseline = DateTime.UtcNow;
+                if (sessionUpdatedAt is { } updated)
+                {
+                    var updatedUtc = updated.ToUniversalTime();
+                    if (updatedUtc > baseline) baseline = updatedUtc;
+                }
+                Archived[file] = baseline;
+            }
+            else
+            {
+                Archived.Remove(file);
+            }
+            _archivedDirty = true;
+            FlushArchived();
         }
     }
 
-    public static (int Moved, string TrashDir) Prune(int days, ISet<string> openFiles)
+    public static List<SessionItem> SelectBatchTargets(
+        IEnumerable<WorkspaceItem> workspaces,
+        int days,
+        bool permanentDelete,
+        bool onlyArchived,
+        ISet<string> openFiles)
     {
         lock (Sync)
         {
             var cutoff = DateTime.Now.AddDays(-days);
-            var stamp = DateTime.UtcNow.ToString("yyyy-MM-ddTHH-mm-ss-fffZ");
-            var trashDir = Path.Combine(AgentDir, "sessions-trash", stamp);
-            var moved = 0;
-            foreach (var workspace in LoadCore())
+            var list = new List<SessionItem>();
+            foreach (var workspace in workspaces)
             {
                 foreach (var session in workspace.Sessions)
                 {
                     if (openFiles.Contains(session.File)) continue;
                     if (session.UpdatedAt >= cutoff) continue;
-                    try
+                    var isArchived = Archived.ContainsKey(session.File);
+                    if (!permanentDelete)
                     {
-                        Directory.CreateDirectory(trashDir);
-                        File.Move(session.File, Path.Combine(trashDir, Path.GetFileName(session.File)), overwrite: true);
-                        Cache.Remove(session.File);
-                        moved += 1;
+                        if (isArchived) continue;
                     }
-                    catch (IOException)
+                    else if (onlyArchived && !isArchived)
                     {
-                        // 单个文件移动失败不影响其余会话
+                        continue;
                     }
-                    catch (UnauthorizedAccessException)
-                    {
-                        // 同上
-                    }
+                    list.Add(session);
                 }
             }
-            return (moved, trashDir);
+            return list;
+        }
+    }
+
+    public static int ArchiveMany(IEnumerable<SessionItem> targets)
+    {
+        lock (Sync)
+        {
+            var nowUtc = DateTime.UtcNow;
+            var count = 0;
+            foreach (var session in targets)
+            {
+                if (Archived.ContainsKey(session.File)) continue;
+                var baseline = session.UpdatedAt.ToUniversalTime();
+                Archived[session.File] = baseline > nowUtc ? baseline : nowUtc;
+                count += 1;
+            }
+            if (count > 0)
+            {
+                _archivedDirty = true;
+                FlushArchived();
+            }
+            return count;
+        }
+    }
+
+    public static (int Deleted, int Failed) DeleteManyPermanently(IEnumerable<SessionItem> targets)
+    {
+        lock (Sync)
+        {
+            var deleted = 0;
+            var failed = 0;
+            foreach (var session in targets)
+            {
+                try
+                {
+                    if (File.Exists(session.File)) File.Delete(session.File);
+                    Cache.Remove(session.File);
+                    if (Archived.Remove(session.File)) _archivedDirty = true;
+                    if (Names.Remove(session.File)) _namesDirty = true;
+                    deleted += 1;
+                }
+                catch (Exception)
+                {
+                    failed += 1;
+                }
+            }
+            FlushArchived();
+            FlushNames();
+            return (deleted, failed);
+        }
+    }
+
+    public static bool DeletePermanently(string file)
+    {
+        lock (Sync)
+        {
+            if (!File.Exists(file))
+            {
+                Archived.Remove(file);
+                Cache.Remove(file);
+                _archivedDirty = true;
+                FlushArchived();
+                return false;
+            }
+            File.Delete(file);
+            Cache.Remove(file);
+            if (Archived.Remove(file))
+            {
+                _archivedDirty = true;
+                FlushArchived();
+            }
+            if (Names.Remove(file))
+            {
+                _namesDirty = true;
+                FlushNames();
+            }
+            return true;
+        }
+    }
+
+    private static string EncodeSessionDirName(string cwd)
+    {
+        var trimmed = cwd.TrimEnd('\\', '/');
+        var encoded = trimmed.Replace(":\\", "--", StringComparison.Ordinal)
+            .Replace(":/", "--", StringComparison.Ordinal)
+            .Replace('\\', '-')
+            .Replace('/', '-')
+            .Replace(':', '-');
+        return $"--{encoded}--";
+    }
+
+    private static string? ReadHeaderCwd(string file)
+    {
+        try
+        {
+            using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+            for (var i = 0; i < 8; i++)
+            {
+                var line = reader.ReadLine();
+                if (line is null) break;
+                var trimmed = line.Trim();
+                if (trimmed.Length == 0 || !trimmed.Contains("\"session\"", StringComparison.Ordinal)) continue;
+                try
+                {
+                    using var doc = JsonDocument.Parse(trimmed);
+                    var root = doc.RootElement;
+                    if (Text(root, "type") == "session" && Text(root, "cwd") is { Length: > 0 } cwd)
+                        return cwd;
+                }
+                catch (JsonException)
+                {
+                }
+            }
+        }
+        catch (Exception)
+        {
+        }
+        return null;
+    }
+
+    /// 把旧版物理归档到 sessions-trash 里的 .jsonl 迁回 sessions 目录并标记为软归档，
+    /// 已有同名活文件的不覆盖；迁移后清空空目录。
+    private static void MigrateLegacyTrashOnce()
+    {
+        if (_legacyTrashMigrated) return;
+        _legacyTrashMigrated = true;
+
+        var trashRoot = Path.Combine(AgentDir, "sessions-trash");
+        if (!Directory.Exists(trashRoot)) return;
+
+        var nowUtc = DateTime.UtcNow;
+        var migrated = 0;
+        try
+        {
+            foreach (var dir in Directory.EnumerateDirectories(trashRoot).OrderByDescending(d => d, StringComparer.OrdinalIgnoreCase))
+            {
+                IEnumerable<string> files;
+                try
+                {
+                    files = Directory.EnumerateFiles(dir, "*.jsonl").ToList();
+                }
+                catch (Exception)
+                {
+                    continue;
+                }
+
+                foreach (var file in files)
+                {
+                    var cwd = ReadHeaderCwd(file);
+                    if (string.IsNullOrWhiteSpace(cwd)) continue;
+
+                    var targetDir = Path.Combine(Root, EncodeSessionDirName(cwd));
+                    var dest = Path.Combine(targetDir, Path.GetFileName(file));
+                    if (File.Exists(dest)) continue;
+
+                    try
+                    {
+                        var info = new FileInfo(file);
+                        var baseline = info.LastWriteTimeUtc > nowUtc ? info.LastWriteTimeUtc : nowUtc;
+                        Directory.CreateDirectory(targetDir);
+                        File.Move(file, dest);
+                        Archived[dest] = baseline;
+                        migrated += 1;
+                    }
+                    catch (Exception)
+                    {
+                        // 单个文件迁移失败不影响其余会话
+                    }
+                }
+
+                try
+                {
+                    if (!Directory.EnumerateFileSystemEntries(dir).Any())
+                        Directory.Delete(dir);
+                }
+                catch (Exception)
+                {
+                }
+            }
+
+            try
+            {
+                if (!Directory.EnumerateFileSystemEntries(trashRoot).Any())
+                    Directory.Delete(trashRoot);
+            }
+            catch (Exception)
+            {
+            }
+        }
+        catch (Exception)
+        {
+        }
+
+        if (migrated > 0)
+        {
+            _archivedDirty = true;
+            FlushArchived();
+        }
+    }
+
+    private static void AutoUnarchiveIfNewMessage(SessionItem item)
+    {
+        if (!Archived.TryGetValue(item.File, out var archivedAtUtc)) return;
+        if (item.UpdatedAt.ToUniversalTime() > archivedAtUtc.AddSeconds(1))
+        {
+            Archived.Remove(item.File);
+            _archivedDirty = true;
+        }
+    }
+
+    private static Dictionary<string, DateTime> LoadArchived()
+    {
+        var map = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            if (File.Exists(ArchivedPath))
+            {
+                var parsed = JsonSerializer.Deserialize<Dictionary<string, DateTime>>(File.ReadAllText(ArchivedPath));
+                if (parsed is not null)
+                {
+                    foreach (var pair in parsed)
+                        map[pair.Key] = DateTime.SpecifyKind(pair.Value, DateTimeKind.Utc);
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // 归档索引损坏时忽略并重新建立
+        }
+        return map;
+    }
+
+    private static void FlushArchived()
+    {
+        if (!_archivedDirty) return;
+        _archivedDirty = false;
+        try
+        {
+            var dir = Path.GetDirectoryName(ArchivedPath)!;
+            Directory.CreateDirectory(dir);
+            var temp = $"{ArchivedPath}.{Environment.ProcessId}.tmp";
+            File.WriteAllText(temp, JsonSerializer.Serialize(Archived));
+            File.Move(temp, ArchivedPath, overwrite: true);
+        }
+        catch (Exception)
+        {
+            // 写失败不影响主列表
         }
     }
 
@@ -186,6 +456,50 @@ public static class Sessions
         var trimmed = cwd.TrimEnd('\\', '/');
         var name = Path.GetFileName(trimmed);
         return string.IsNullOrEmpty(name) ? cwd : name;
+    }
+
+    private static string ExtractSessionIdFromFileName(string file)
+    {
+        var stem = Path.GetFileNameWithoutExtension(file);
+        var underscore = stem.LastIndexOf('_');
+        return underscore >= 0 && underscore + 1 < stem.Length ? stem[(underscore + 1)..] : stem;
+    }
+
+    /// 当会话文件缺少首行 {"type":"session"} 头时（例如大文件被裁剪/移走后旧进程继续追加写入），
+    /// 从目录名 `--D--project-shapez-MLJ_Shapez_Mods--` 还原工作区路径（优先按磁盘真实目录分段匹配）。
+    private static string? ResolveFallbackCwd(string sessionFile)
+    {
+        var dirName = Path.GetFileName(Path.GetDirectoryName(sessionFile));
+        if (string.IsNullOrEmpty(dirName) || !dirName.StartsWith("--", StringComparison.Ordinal) || !dirName.EndsWith("--", StringComparison.Ordinal))
+            return null;
+        var inner = dirName[2..^2];
+        if (inner.Length < 3 || !char.IsLetter(inner[0]) || inner[1] != '-' || inner[2] != '-')
+            return null;
+
+        var root = $"{char.ToUpperInvariant(inner[0])}:\\";
+        var rest = inner[3..];
+        if (rest.Length == 0) return root;
+
+        var tokens = rest.Split('-');
+        return MatchExistingPath(root, tokens, 0) ?? Path.Combine(root, string.Join(Path.DirectorySeparatorChar, tokens));
+    }
+
+    private static string? MatchExistingPath(string currentDir, string[] tokens, int index)
+    {
+        if (index >= tokens.Length)
+            return Directory.Exists(currentDir) ? currentDir : null;
+
+        // 优先尝试含连字符的较长目录名（如 pi-desktop），再回退到短分段。
+        for (var end = tokens.Length; end > index; end--)
+        {
+            var segment = string.Join("-", tokens, index, end - index);
+            if (segment.Length == 0) continue;
+            var candidate = Path.Combine(currentDir, segment);
+            if (!Directory.Exists(candidate)) continue;
+            var resolved = MatchExistingPath(candidate, tokens, end);
+            if (resolved is not null) return resolved;
+        }
+        return null;
     }
 
     private static Dictionary<string, string> LoadNames()
@@ -254,7 +568,8 @@ public static class Sessions
         var headText = ReadRange(file, 0, (int)Math.Min(HeadBytes, info.Length));
         var head = Parse(headText, false);
         var header = head.Find(record => record.Type == "session");
-        if (header?.Cwd is null || header.Cwd.Length == 0) return null;
+        var cwd = header?.Cwd is { Length: > 0 } headerCwd ? headerCwd : ResolveFallbackCwd(file);
+        if (string.IsNullOrEmpty(cwd)) return null;
 
         List<Record> tail;
         if (info.Length > HeadBytes)
@@ -338,8 +653,8 @@ public static class Sessions
         var item = new SessionItem
         {
             File = file,
-            Id = header.Id ?? Path.GetFileNameWithoutExtension(file),
-            Cwd = header.Cwd,
+            Id = header?.Id ?? ExtractSessionIdFromFileName(file),
+            Cwd = cwd,
             Title = displayName,
             Detail = Truncate(first, 200),
             Caption = caption,

@@ -34,7 +34,8 @@
     <Geometry x:Key="PlusIcon">M 4,8 H 12 M 8,4 V 12</Geometry>
     <Geometry x:Key="FolderIcon">M 1.5,3.5 H 5.5 L 7,5 H 12.5 V 11.5 H 1.5 Z</Geometry>
     <Geometry x:Key="ShellIcon">M 3.5,4.5 L 7,8 L 3.5,11.5 M 8.5,11.5 H 12.5</Geometry>
-    <Geometry x:Key="ArchiveIcon">M 3.5,4.5 H 12.5 M 6,4.5 V 3 H 10 V 4.5 M 4.5,4.5 L 5,13 H 11 L 11.5,4.5 M 7,7 V 10.5 M 9,7 V 10.5</Geometry>
+    <Geometry x:Key="ArchiveIcon">M 2.5,3.5 H 13.5 V 6 H 2.5 Z M 3.5,6 V 12.5 H 12.5 V 6 M 6.5,8.5 H 9.5</Geometry>
+    <Geometry x:Key="UnarchiveIcon">M 2.5,3.5 H 13.5 V 6 H 2.5 Z M 3.5,6 V 12.5 H 12.5 V 6 M 8,11 V 7.5 M 6.3,9.2 L 8,7.5 L 9.7,9.2</Geometry>
 
     <Style x:Key="CaptionIconButton" TargetType="Button" BasedOn="{StaticResource IconButton}">
       <Setter Property="shell:WindowChrome.IsHitTestVisibleInChrome" Value="True" />
@@ -84,19 +85,22 @@
       <Setter Property="Margin" Value="8,0,0,0" />
     </Style>
 
+    <ContextMenu x:Key="SessionContextMenu" Opened="OnSessionContextMenuOpened">
+      <MenuItem Header="打开 / 重启终端" Click="OnSessionMenuRestart" />
+      <MenuItem Header="关闭终端" Click="OnSessionMenuClose" />
+      <Separator />
+      <MenuItem Tag="ToggleArchive" Header="归档会话" Click="OnSessionMenuArchive" />
+      <MenuItem Header="复制会话文件路径" Click="OnSessionMenuCopyPath" />
+      <Separator />
+      <MenuItem Header="永久删除会话…" Click="OnSessionMenuDelete" />
+    </ContextMenu>
+
     <DataTemplate x:Key="SessionRowTemplate">
       <Border x:Name="SessionRow" Height="35" Margin="0,0,0,1" CornerRadius="6" Background="Transparent"
+              BorderBrush="Transparent" BorderThickness="1"
+              ContextMenu="{StaticResource SessionContextMenu}"
               Cursor="Hand" MouseLeftButtonUp="OnSessionClick" ToolTip="{Binding TooltipText}"
               ToolTipService.ShowDuration="20000">
-        <Border.ContextMenu>
-          <ContextMenu>
-            <MenuItem Header="打开 / 重启终端" Click="OnSessionMenuRestart" />
-            <MenuItem Header="关闭终端" Click="OnSessionMenuClose" />
-            <Separator />
-            <MenuItem Header="归档到 sessions-trash" Click="OnSessionMenuArchive" />
-            <MenuItem Header="复制会话文件路径" Click="OnSessionMenuCopyPath" />
-          </ContextMenu>
-        </Border.ContextMenu>
         <Grid>
           <Border x:Name="SelectionMark" Width="3" Height="18" CornerRadius="1.5" Margin="2,0,0,0" Background="{StaticResource Accent}"
                   HorizontalAlignment="Left" Visibility="Collapsed" />
@@ -104,13 +108,18 @@
             <Grid.ColumnDefinitions>
               <ColumnDefinition Width="19" />
               <ColumnDefinition Width="*" />
+              <ColumnDefinition Width="Auto" />
               <ColumnDefinition Width="Auto" MinWidth="26" />
             </Grid.ColumnDefinitions>
             <Ellipse x:Name="StatusDot" Width="7.5" Height="7.5" HorizontalAlignment="Left" VerticalAlignment="Center"
                      Stroke="{StaticResource Faint}" StrokeThickness="1" />
             <TextBlock x:Name="SessionCaption" Grid.Column="1" Text="{Binding Caption}" FontSize="16" Foreground="{StaticResource Text}"
-                       Margin="0,0,8,0" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-            <Grid Grid.Column="2" VerticalAlignment="Center">
+                       Margin="0,0,6,0" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+            <Border x:Name="OrphanBadge" Grid.Column="2" Visibility="Collapsed" Margin="0,0,6,0" Padding="5,1"
+                    CornerRadius="4" Background="#EF4444" VerticalAlignment="Center">
+              <TextBlock Text="异常孤儿" FontSize="11.5" FontWeight="Bold" Foreground="White" />
+            </Border>
+            <Grid Grid.Column="3" VerticalAlignment="Center">
               <TextBlock x:Name="SessionTime" Text="{Binding TimeText}" Typography.NumeralAlignment="Tabular"
                          Foreground="{StaticResource Muted}" FontSize="14.5"
                          HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,3,0" />
@@ -119,7 +128,7 @@
                       ToolTip="{Binding CloseTip}" Click="OnSessionStopClick" />
               <Button x:Name="RowArchive" Style="{StaticResource RowArchiveAction}" Content="{StaticResource ArchiveIcon}"
                       Visibility="Collapsed" Opacity="0" IsHitTestVisible="False" HorizontalAlignment="Right"
-                      ToolTip="归档会话到 sessions-trash" Click="OnSessionArchiveClick" />
+                      ToolTip="{Binding ArchiveTip}" Click="OnSessionArchiveClick" />
             </Grid>
           </Grid>
         </Grid>
@@ -132,6 +141,9 @@
         <DataTrigger Binding="{Binding Status}" Value="{x:Static local:SessionStatus.Closed}">
           <Setter TargetName="SessionCaption" Property="Foreground" Value="{StaticResource Muted}" />
           <Setter TargetName="RowArchive" Property="Visibility" Value="Visible" />
+        </DataTrigger>
+        <DataTrigger Binding="{Binding Archived}" Value="True">
+          <Setter TargetName="RowArchive" Property="Content" Value="{StaticResource UnarchiveIcon}" />
         </DataTrigger>
         <DataTrigger Binding="{Binding Status}" Value="{x:Static local:SessionStatus.Starting}">
           <Setter TargetName="StatusDot" Property="Stroke" Value="{StaticResource Warn}" />
@@ -169,6 +181,18 @@
           <Setter TargetName="SelectionMark" Property="Visibility" Value="Visible" />
           <Setter TargetName="SessionCaption" Property="Foreground" Value="White" />
           <Setter TargetName="SessionCaption" Property="FontWeight" Value="SemiBold" />
+        </DataTrigger>
+        <DataTrigger Binding="{Binding HasOrphanWorking}" Value="True">
+          <Setter TargetName="SessionRow" Property="Background" Value="#5C1616" />
+          <Setter TargetName="SessionRow" Property="BorderBrush" Value="#EF4444" />
+          <Setter TargetName="SelectionMark" Property="Visibility" Value="Visible" />
+          <Setter TargetName="SelectionMark" Property="Background" Value="#EF4444" />
+          <Setter TargetName="StatusDot" Property="Stroke" Value="#FF6B6B" />
+          <Setter TargetName="StatusDot" Property="Fill" Value="#FF6B6B" />
+          <Setter TargetName="SessionCaption" Property="Foreground" Value="#FFE4E6" />
+          <Setter TargetName="SessionCaption" Property="FontWeight" Value="Bold" />
+          <Setter TargetName="SessionTime" Property="Foreground" Value="#FCA5A5" />
+          <Setter TargetName="OrphanBadge" Property="Visibility" Value="Visible" />
         </DataTrigger>
       </DataTemplate.Triggers>
     </DataTemplate>
@@ -238,7 +262,7 @@
               <MenuItem Header="一键更新 Pi" Click="OnUpdatePi" />
               <MenuItem x:Name="RebuildMenuItem" Header="编译并重开" Click="OnRebuildClick" />
               <MenuItem x:Name="RestartAllMenuItem" Header="重启全部终端" Click="OnRestartAllTerminals" />
-              <MenuItem Header="清理 14 天前会话" Click="OnPruneClick" />
+              <MenuItem Header="批量归档/删除会话…" Click="OnPruneClick" />
               <MenuItem Header="退出并关闭全部终端" Click="OnExitAndCloseAll" />
               <Separator />
               <MenuItem x:Name="ExportExeMenuItem" Header="导出 EXE…" Click="OnExportExe" />
@@ -341,10 +365,23 @@
             <ItemsControl x:Name="TerminalList" Margin="6,0,6,4" ItemTemplate="{StaticResource SessionRowTemplate}" />
 
             <Grid Height="28" Margin="8,6,8,0">
-              <TextBlock Text="工作区" Style="{StaticResource SectionTitle}" />
-              <Button Style="{StaticResource RowAction}" Content="{StaticResource PlusIcon}"
-                      HorizontalAlignment="Right" Click="OnAddWorkspace" ToolTip="选择文件夹并新建会话" />
+              <TextBlock x:Name="WorkspaceSectionTitle" Text="工作区" Style="{StaticResource SectionTitle}" />
+              <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                <ToggleButton x:Name="ShowArchivedToggle" Style="{StaticResource ArchiveToggleButton}"
+                              Margin="0,0,4,0" Click="OnToggleArchivedView" ToolTip="切换查看已归档会话">
+                  <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Path Style="{StaticResource IconStroke}" Width="12" Height="12" Data="{StaticResource ArchiveIcon}"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                          VerticalAlignment="Center" Margin="0,0,4,0" />
+                    <TextBlock x:Name="ArchivedToggleText" Text="已归档" VerticalAlignment="Center" />
+                  </StackPanel>
+                </ToggleButton>
+                <Button Style="{StaticResource RowAction}" Content="{StaticResource PlusIcon}"
+                        Click="OnAddWorkspace" ToolTip="选择文件夹并新建会话" />
+              </StackPanel>
             </Grid>
+            <TextBlock x:Name="ArchivedEmptyHint" Text="暂无已归档会话" Margin="16,10,16,8" FontSize="14"
+                       Foreground="{StaticResource Faint}" Visibility="Collapsed" />
             <ItemsControl x:Name="WorkspaceList" Margin="6,0,6,8">
               <ItemsControl.ItemTemplate>
                 <DataTemplate>
@@ -414,6 +451,26 @@
                 </DataTemplate>
               </ItemsControl.ItemTemplate>
             </ItemsControl>
+            <Button x:Name="LoadMoreArchivedButton" Visibility="Collapsed" Margin="10,2,10,12" Height="30"
+                    Background="{StaticResource Layer}" Foreground="{StaticResource Muted}" FontSize="13.5"
+                    BorderBrush="{StaticResource BorderStrong}" BorderThickness="1" Cursor="Hand"
+                    Click="OnLoadMoreArchived">
+              <Button.Template>
+                <ControlTemplate TargetType="Button">
+                  <Border x:Name="Chrome" Background="{TemplateBinding Background}"
+                          BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                          CornerRadius="6">
+                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                  </Border>
+                  <ControlTemplate.Triggers>
+                    <Trigger Property="IsMouseOver" Value="True">
+                      <Setter TargetName="Chrome" Property="Background" Value="{StaticResource LayerPressed}" />
+                      <Setter Property="Foreground" Value="{StaticResource Text}" />
+                    </Trigger>
+                  </ControlTemplate.Triggers>
+                </ControlTemplate>
+              </Button.Template>
+            </Button>
           </StackPanel>
         </ScrollViewer>
       </DockPanel>
