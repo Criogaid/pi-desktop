@@ -386,6 +386,7 @@ internal sealed class TerminalHost : HwndHost
     private int _alignmentTicks;
     private TerminalWindow? _active;
     private bool _hostMinimized;
+    private bool _startupComplete;
     private IntPtr _surface;
     private IntPtr _lastExternalForeground;
     private string _lastStateJson = "";
@@ -915,6 +916,8 @@ internal sealed class TerminalHost : HwndHost
         }
     }
 
+    public void MarkStartupComplete() => _startupComplete = true;
+
     private void ScanExternalTerms(bool force = false)
     {
         var now = DateTime.UtcNow;
@@ -983,8 +986,12 @@ internal sealed class TerminalHost : HwndHost
                 continue;
             }
 
-            // 后台无窗口孤儿若处于空闲状态（且已过短暂启动缓冲期），直接自动杀掉，避免僵尸进程残留。
-            if (status.WorkingSince is null && now - info.LastWriteTimeUtc >= TimeSpan.FromSeconds(3))
+            // 后台无窗口孤儿若处于空闲状态（且已完成启动重接、无脱离状态文件、桌面确实不存在其 WT 窗口、已过缓冲期），才自动杀掉。
+            if (_startupComplete
+                && !File.Exists(DetachedPath)
+                && status.WorkingSince is null
+                && now - info.LastWriteTimeUtc >= TimeSpan.FromSeconds(5)
+                && TerminalWindow.FindHandle($"PiDesk:{tag}") == IntPtr.Zero)
             {
                 if (TryKillNodeProcess(pid))
                 {

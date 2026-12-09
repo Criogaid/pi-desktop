@@ -429,6 +429,25 @@
                       <ItemsControl ItemsSource="{Binding Sessions}" Margin="8,0,0,0"
                                     ItemTemplate="{StaticResource SessionRowTemplate}"
                                     Visibility="{Binding Expanded, Converter={StaticResource BoolToVis}}" />
+                      <Button Content="{Binding MoreSessionsText}" Margin="16,2,6,4" Height="26"
+                              HorizontalContentAlignment="Left" Padding="8,0" FontSize="12.5"
+                              Background="Transparent" Foreground="{StaticResource Muted}"
+                              BorderThickness="0" Cursor="Hand" Click="OnWorkspaceLoadMore"
+                              Visibility="{Binding ShowMoreButton, Converter={StaticResource BoolToVis}}">
+                        <Button.Template>
+                          <ControlTemplate TargetType="Button">
+                            <Border x:Name="Chrome" Background="{TemplateBinding Background}" CornerRadius="5" Padding="{TemplateBinding Padding}">
+                              <ContentPresenter VerticalAlignment="Center" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" />
+                            </Border>
+                            <ControlTemplate.Triggers>
+                              <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Chrome" Property="Background" Value="{StaticResource Layer}" />
+                                <Setter Property="Foreground" Value="{StaticResource Accent}" />
+                              </Trigger>
+                            </ControlTemplate.Triggers>
+                          </ControlTemplate>
+                        </Button.Template>
+                      </Button>
                     </StackPanel>
                   </Border>
                   <DataTemplate.Triggers>

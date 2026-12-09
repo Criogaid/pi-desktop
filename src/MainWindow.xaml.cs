@@ -99,6 +99,12 @@ public sealed class WorkspaceVm
 
     public bool Expanded { get; set; } = true;
 
+    public int RemainingCount { get; set; }
+
+    public bool ShowMoreButton => Expanded && RemainingCount > 0;
+
+    public string MoreSessionsText => $"展开更多历史会话（还有 {RemainingCount} 条）";
+
     public List<SessionVm> Sessions { get; set; } = new();
 }
 
@@ -146,7 +152,10 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _clock = new() { Interval = TimeSpan.FromSeconds(1) };
     private FileSystemWatcher? _sessionsWatcher;
     private readonly Dictionary<string, SessionVm> _vms = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _workspaceLimits = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _collapsed = new(StringComparer.OrdinalIgnoreCase);
+    private const int DefaultSessionsPerWorkspace = 15;
+    private const int MaxSearchResults = 60;
     private List<string> _workOrder = new();
     private List<WorkspaceItem> _loaded = new();
     private string? _activeKey;
@@ -161,6 +170,7 @@ public partial class MainWindow : Window
     private bool _maximizePressed;
     private bool _loadingSessions;
     private bool _showArchived;
+    private bool _initialCollapseApplied;
     private int _archivedLimit = 50;
     private HostCommandListener? _hostCommands;
 
@@ -204,11 +214,10 @@ public partial class MainWindow : Window
             MessageBox.Show(this, message + "\n\n建议先关掉其中一个终端再继续。", "会话重复",
                 MessageBoxButton.OK, MessageBoxImage.Warning);
         };
-        // 启动时不阻塞 UI 线程扫盘：先完成首帧渲染，再在 ContentRendered 异步加载会话。
+        // 启动时不阻塞 UI 线程扫盘：先完成首帧渲染，先重接脱离终端，再后台低优先级加载会话，绝不误杀待重接终端。
         _hostCommands = new HostCommandListener(Dispatcher, HandleHostCommand);
         _hostCommands.Start();
         _refresh.Tick += (_, _) => OnPollTick();
-        _refresh.Start();
         _watchDebounce.Tick += (_, _) =>
         {
             _watchDebounce.Stop();
@@ -221,13 +230,15 @@ public partial class MainWindow : Window
         Closing += OnWindowClosing;
         Activated += (_, _) =>
         {
-            OnPollTick();
+            if (_refresh.IsEnabled) OnPollTick();
             Dispatcher.BeginInvoke(DispatcherPriority.Input, () => Terminal.FocusActive());
         };
         ContentRendered += (_, _) =>
         {
-            OnPollTick();
             OpenFromCommandLine();
+            Terminal.MarkStartupComplete();
+            _refresh.Start();
+            OnPollTick();
         };
     }
 
@@ -643,7 +654,19 @@ public partial class MainWindow : Window
         try
         {
             var stateShifted = false;
-            var loaded = await Task.Run(Sessions.Load);
+            var loaded = await Task.Run(() =>
+            {
+                var prev = Thread.CurrentThread.Priority;
+                try
+                {
+                    Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
+                    return Sessions.Load();
+                }
+                finally
+                {
+                    Thread.CurrentThread.Priority = prev;
+                }
+            });
             if (_isDragging) return;
             _loaded = loaded;
             SyncTerminals();
@@ -785,6 +808,7 @@ public partial class MainWindow : Window
         var parts = new List<string> { Filter.Text, _activeCwd ?? "", _activeKey ?? "", _activeFile ?? "", _showArchived ? $"arch:{_archivedLimit}" : "arch:0" };
         parts.AddRange(_workOrder);
         parts.AddRange(_collapsed.OrderBy(item => item, StringComparer.OrdinalIgnoreCase));
+        parts.AddRange(_workspaceLimits.OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase).Select(p => $"lim:{p.Key}:{p.Value}"));
         foreach (var workspace in _loaded)
         {
             parts.Add("w:" + workspace.Cwd);
@@ -865,6 +889,25 @@ public partial class MainWindow : Window
         }
         else
         {
+            if (!_initialCollapseApplied && query.Length == 0 && orderedWorkspaces.Count > 0)
+            {
+                _initialCollapseApplied = true;
+                var totalUnarchived = orderedWorkspaces.Sum(w => w.Sessions.Count(s => !Sessions.IsArchived(s.File)));
+                if (_collapsed.Count == 0 && totalUnarchived > 80 && orderedWorkspaces.Count > 5)
+                {
+                    var keepOpen = orderedWorkspaces
+                        .OrderByDescending(w => w.Sessions.Any(s => Terminal.IsOpen(s.File) || Terminal.IsStarting(s.File) || Terminal.HasExternalLive(s.File)) ? 1 : 0)
+                        .ThenByDescending(w => w.Sessions.Count > 0 ? w.Sessions.Max(s => s.UpdatedAt) : DateTime.MinValue)
+                        .Take(5)
+                        .Select(w => w.Cwd)
+                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    foreach (var w in orderedWorkspaces)
+                    {
+                        if (!keepOpen.Contains(w.Cwd)) _collapsed.Add(w.Cwd);
+                    }
+                }
+            }
+            var searchBudget = query.Length > 0 ? MaxSearchResults : int.MaxValue;
             foreach (var workspace in orderedWorkspaces)
             {
                 var wsMatch = query.Length == 0
@@ -888,17 +931,38 @@ public partial class MainWindow : Window
                         TitleText.Text = session.Caption;
                 }
 
-                var sessions = new List<SessionVm>();
-                if (wsMatch) sessions.AddRange(wsPendings);
+                var matchedSessions = new List<SessionItem>();
                 foreach (var session in viewSessions)
                 {
                     if (!wsMatch && !Matches(session, query)) continue;
-                    sessions.Add(ToVm(session, displayIds));
+                    matchedSessions.Add(session);
                 }
 
-                if (sessions.Count == 0 && wsPendings.Count == 0) continue;
+                if (matchedSessions.Count == 0 && wsPendings.Count == 0) continue;
 
-                var expanded = !_collapsed.Contains(workspace.Cwd);
+                var expanded = query.Length > 0 || !_collapsed.Contains(workspace.Cwd);
+                var wsLimit = _workspaceLimits.GetValueOrDefault(workspace.Cwd, DefaultSessionsPerWorkspace);
+                var effectiveLimit = query.Length > 0 ? Math.Min(searchBudget, wsLimit) : wsLimit;
+
+                var sessions = new List<SessionVm>();
+                if (wsMatch) sessions.AddRange(wsPendings);
+                var shownFromDisk = 0;
+                if (expanded)
+                {
+                    foreach (var session in matchedSessions)
+                    {
+                        var mustShow = Terminal.IsOpen(session.File)
+                            || Terminal.IsStarting(session.File)
+                            || Terminal.HasExternalLive(session.File)
+                            || string.Equals(session.File, _activeFile, StringComparison.OrdinalIgnoreCase);
+                        if (!mustShow && shownFromDisk >= effectiveLimit) continue;
+                        sessions.Add(ToVm(session, displayIds));
+                        shownFromDisk += 1;
+                    }
+                    if (query.Length > 0) searchBudget = Math.Max(0, searchBudget - shownFromDisk);
+                }
+                var remaining = expanded ? Math.Max(0, matchedSessions.Count - shownFromDisk) : 0;
+
                 var hasActiveChild = sessions.Any(s => s.Active);
                 var runCount = viewSessions.Count(s => Terminal.IsWorking(s.File))
                                + pendings.Count(p => string.Equals(p.Cwd, workspace.Cwd, StringComparison.OrdinalIgnoreCase) && Terminal.IsWorking(p.Key));
@@ -915,6 +979,7 @@ public partial class MainWindow : Window
                     },
                     Active = string.Equals(workspace.Cwd, _activeCwd, StringComparison.OrdinalIgnoreCase) && (!expanded || !hasActiveChild),
                     Expanded = expanded,
+                    RemainingCount = remaining,
                     Sessions = sessions,
                 });
             }
@@ -1674,6 +1739,15 @@ public partial class MainWindow : Window
         if (sender is not FrameworkElement { DataContext: WorkspaceVm workspace }) return;
         e.Handled = true;
         OpenTerminal(null, workspace.Cwd, "新会话");
+    }
+
+    private void OnWorkspaceLoadMore(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: WorkspaceVm workspace }) return;
+        e.Handled = true;
+        var current = _workspaceLimits.GetValueOrDefault(workspace.Cwd, DefaultSessionsPerWorkspace);
+        _workspaceLimits[workspace.Cwd] = current + 40;
+        RenderCurrent();
     }
 
     private void OnSessionClick(object sender, MouseButtonEventArgs e)

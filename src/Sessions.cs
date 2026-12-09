@@ -28,12 +28,12 @@ public sealed class WorkspaceItem
     public List<SessionItem> Sessions { get; } = new();
 }
 
-/// 读 Pi 的会话目录。严格只读每个文件的轻量头尾（<= 32KB + 64KB）并持久化索引缓存，绝不整份扫描大文件。
+/// 读 Pi 的会话目录。严格只读每个文件的轻量头尾（<= 16KB + 16KB）并持久化索引缓存，绝不整份扫描大文件。
 public static class Sessions
 {
-    private const int HeadBytes = 32 * 1024;
-    private const int HeadFallbackBytes = 128 * 1024;
-    private const int TailBytes = 64 * 1024;
+    private const int HeadBytes = 16 * 1024;
+    private const int HeadFallbackBytes = 64 * 1024;
+    private const int TailBytes = 16 * 1024;
 
     private static readonly Regex NameSuffix = new(@"\s*·\s*[0-9A-Za-z-]+$", RegexOptions.Compiled);
     private static readonly Regex Ellipsis = new(@"[…]+$", RegexOptions.Compiled);
@@ -638,52 +638,27 @@ public static class Sessions
         }
 
         var headLen = (int)Math.Min(HeadBytes, info.Length);
-        var headText = ReadRange(file, 0, headLen);
-        var head = Parse(headText, false);
-        var first = FirstUserText(head);
+        var (header, first, headName) = ReadHeadSummary(file, headLen);
         if (first.Length == 0 && info.Length > headLen)
         {
-            // 少数会话首行或系统消息超过 32KB 时，仅针对该文件补读到 128KB。
+            // 少数会话首行或系统消息超过 16KB 时，仅针对该文件补读到 64KB。
             headLen = (int)Math.Min(HeadFallbackBytes, info.Length);
-            headText = ReadRange(file, 0, headLen);
-            head = Parse(headText, false);
-            first = FirstUserText(head);
+            (header, first, headName) = ReadHeadSummary(file, headLen);
         }
-        var header = head.Find(record => record.Type == "session");
         var cwd = header?.Cwd is { Length: > 0 } headerCwd ? headerCwd : ResolveFallbackCwd(file);
         if (string.IsNullOrEmpty(cwd)) return null;
 
-        List<Record> tail;
+        string name = "";
+        string lastMessageAt = "";
+        string lastTimestamp = "";
+        string lastUserText = "";
         if (info.Length > headLen)
         {
-            tail = ReadTailRecords(file, info.Length);
+            (name, lastMessageAt, lastTimestamp, lastUserText) = ReadTailSummary(file, info.Length);
         }
-        else
+        else if (headName.Length > 0)
         {
-            tail = head;
-        }
-
-        var name = "";
-        var lastMessageAt = "";
-        var lastTimestamp = "";
-        var lastUserText = "";
-        for (var index = tail.Count - 1; index >= 0; index -= 1)
-        {
-            var record = tail[index];
-            if (lastTimestamp.Length == 0 && record.Timestamp is { Length: > 0 } anyStamp) lastTimestamp = anyStamp;
-            if (lastMessageAt.Length == 0 && record.Type == "message" && record.Timestamp is { Length: > 0 } stamp)
-            {
-                lastMessageAt = stamp;
-            }
-            if (lastUserText.Length == 0 && record.Type == "message" && record.Role == "user" && record.Text is { Length: > 0 } uText)
-            {
-                lastUserText = uText;
-            }
-            if (name.Length == 0 && record.Type == "session_info" && record.Name is { Length: > 0 } written)
-            {
-                name = written;
-            }
-            if (name.Length > 0 && lastMessageAt.Length > 0 && lastUserText.Length > 0 && lastTimestamp.Length > 0) break;
+            name = headName;
         }
 
         // 绝不做几十 MB 的文件正文回扫：仅依次检查尾部窗口 → 本地名字缓存 → 文件头。
@@ -699,11 +674,8 @@ public static class Sessions
             if (cachedName.Length > 0) name = cachedName;
         }
 
-        if (name.Length == 0)
-        {
-            var headInfo = head.Find(record => record.Type == "session_info" && record.Name is { Length: > 0 });
-            if (headInfo?.Name is { } fallbackName) name = fallbackName;
-        }
+        if (name.Length == 0 && headName.Length > 0)
+            name = headName;
 
         if (first.Length == 0) first = lastUserText;
         var label = NameSuffix.Replace(name, "").Trim();
@@ -805,13 +777,76 @@ public static class Sessions
         };
     }
 
-    /// 单次固定上限读取文件尾部，不再 4 倍膨胀到 16MB；若末行超长则回退到文件修改时间。
-    private static List<Record> ReadTailRecords(string file, long size)
+    /// 快速扫头部：拿到 session 头、首条用户消息和头部名字就提前停止，不解析其余无关 JSON 行。
+    private static (Record? Header, string FirstUser, string HeadName) ReadHeadSummary(string file, int length)
+    {
+        var text = ReadRange(file, 0, length);
+        var lines = text.Split('\n');
+        Record? header = null;
+        var firstUser = "";
+        var headName = "";
+        foreach (var raw in lines)
+        {
+            var line = raw.Trim();
+            if (line.Length == 0) continue;
+            var wantSession = header is null && line.Contains("\"session\"", StringComparison.Ordinal);
+            var wantInfo = headName.Length == 0 && line.Contains("\"session_info\"", StringComparison.Ordinal);
+            var wantUser = firstUser.Length == 0 && line.Contains("\"user\"", StringComparison.Ordinal);
+            if (!wantSession && !wantInfo && !wantUser) continue;
+            try
+            {
+                using var doc = JsonDocument.Parse(line);
+                var rec = Read(doc.RootElement);
+                if (header is null && rec.Type == "session") header = rec;
+                else if (headName.Length == 0 && rec.Type == "session_info" && rec.Name is { Length: > 0 } n) headName = n;
+                else if (firstUser.Length == 0 && rec.Type == "message" && rec.Role == "user" && rec.Text is { Length: > 0 } t) firstUser = t;
+                if (header is not null && firstUser.Length > 0 && headName.Length > 0) break;
+            }
+            catch (JsonException)
+            {
+                // 半条或写坏的行，跳过
+            }
+        }
+        return (header, firstUser, headName);
+    }
+
+    /// 单次固定上限倒扫尾部：只解析最后几条含 timestamp / session_info 的行，拿到即停。
+    private static (string Name, string LastMessageAt, string LastTimestamp, string LastUserText) ReadTailSummary(string file, long size)
     {
         var length = (int)Math.Min(TailBytes, size);
         var start = size - length;
         var text = ReadRange(file, start, length);
-        return Parse(text, start > 0);
+        var lines = text.Split('\n');
+        var minIndex = start > 0 ? 1 : 0;
+        var hasInfoToken = text.Contains("\"session_info\"", StringComparison.Ordinal);
+
+        var name = "";
+        var lastMessageAt = "";
+        var lastTimestamp = "";
+        var lastUserText = "";
+        for (var index = lines.Length - 1; index >= minIndex; index -= 1)
+        {
+            var line = lines[index].Trim();
+            if (line.Length == 0) continue;
+            var wantInfo = hasInfoToken && name.Length == 0 && line.Contains("\"session_info\"", StringComparison.Ordinal);
+            var wantStamp = lastMessageAt.Length == 0 && line.Contains("\"timestamp\"", StringComparison.Ordinal);
+            if (!wantInfo && !wantStamp) continue;
+            try
+            {
+                using var doc = JsonDocument.Parse(line);
+                var rec = Read(doc.RootElement);
+                if (lastTimestamp.Length == 0 && rec.Timestamp is { Length: > 0 } anyStamp) lastTimestamp = anyStamp;
+                if (lastMessageAt.Length == 0 && rec.Type == "message" && rec.Timestamp is { Length: > 0 } stamp) lastMessageAt = stamp;
+                if (lastUserText.Length == 0 && rec.Type == "message" && rec.Role == "user" && rec.Text is { Length: > 0 } uText) lastUserText = uText;
+                if (name.Length == 0 && rec.Type == "session_info" && rec.Name is { Length: > 0 } written) name = written;
+                if (lastMessageAt.Length > 0 && (!hasInfoToken || name.Length > 0)) break;
+            }
+            catch (JsonException)
+            {
+                // 半条或写坏的行，跳过
+            }
+        }
+        return (name, lastMessageAt, lastTimestamp, lastUserText);
     }
 
     private static string Truncate(string text, int length) => text.Length <= length ? text : text[..length] + "…";
