@@ -12,11 +12,12 @@ AGY acts as high-level architect, parallel dispatcher, and final reviewer: **pro
 
 - **Never switch any Pi model without explicit user instruction**: Do NOT call `configure_session` to change a Pi session's model unless the user explicitly asks to switch models.
 - **Never `abort_session` or intervene on 503 / 429 / rate-limit / upstream server errors**: Leave Pi alone and let Pi's own backoff/retry plugin handle transient API or server errors automatically.
+- **Never close, abort, or archive user-created sessions (or another conversation's sessions)**: You may ONLY call `close_session` / `archive_session` on sessions that **this conversation itself created** via `open_session(cwd=...)` and tracked in its own `pi-binding.md`. PiDesk host also hard-blocks MCP from closing or archiving user-created sessions (`createdByMcp: false`).
 - **Role boundary**: Focus strictly on task direction, architecture, and code quality; do NOT meddle with server or account availability issues.
 
 ## Tool Access
 
-- **Preferred**: Use the `pidesk` MCP tools (`list_workspaces`, `list_sessions`, `list_models`, `open_session`, `configure_session`, `send_message`, `read_session`, `abort_session`, `focus_session`, `close_session`).
+- **Preferred**: Use the `pidesk` MCP tools (`list_workspaces`, `list_sessions`, `list_models`, `open_session`, `configure_session`, `send_message`, `read_session`, `abort_session`, `focus_session`, `close_session`, `archive_session`).
 - **CLI fallback** (always available, also used for background `wait` / `wait-many`):
   `node "<PIDESK_DIR>\out\pidesk-ctl.mjs" <subcommand> --json`
 
@@ -34,11 +35,13 @@ AGY acts as high-level architect, parallel dispatcher, and final reviewer: **pro
   - **Practical concurrency**: Typically keep **2–4** active concurrent Pi sessions (scale higher only when workstreams are clearly independent and lightweight; avoid running multiple CPU-heavy full builds/benchmarks simultaneously on the same repo/machine).
 - **Serial (reuse 1 Pi session)**:
   - Use when steps have strict sequential dependencies, modify the same tightly coupled files/interfaces, or when the task is small enough that splitting adds coordination overhead instead of speed.
-- **Session Roster Persistence**:
-  - Persist active/bound Pi sessions in the current conversation's artifact `pi-binding.md` as a roster table (`Workstream`, `sessionId`, `sessionFile`, `tag`, `cwd`, `Owned Scope`, `Status`, `Rework Count`) plus confirmed plan steps and dependencies.
-  - Prefer permanent `sessionId` (or `sessionFile`) over transient terminal `tag` so reopening after a PiDesk restart works seamlessly.
-  - If a previously bound session is closed when resuming, reopen it via `open_session(sessionId=..., activate=false)`.
-  - Clean up finished one-off parallel worker sessions with `close_session` when they are no longer needed (or keep reusable primary sessions open and clearly named).
+- **Session Reuse & Lifecycle Hygiene (MANDATORY — NO IDLE / `-v2/-v3/-v4` CLUTTER)**:
+  - **Reuse First**: For follow-up iterations, bug fixes, or next steps of the **same workstream/topic**, ALWAYS reuse the existing live Pi session via `send_message` (preserves full context and avoids 10s+ WT/extension cold start). Only open a fresh session when the previous context is genuinely polluted or a distinct parallel workstream is needed.
+  - **Retire ONLY Your Own Superseded & Finished Workers Immediately**: When a one-off parallel worker that **this conversation created** finishes and will not be reused, or an older version (`v1/v2/v3`) that **this conversation created** is superseded by a new session, IMMEDIATELY call `close_session(target, archive=true)` (or `archive_session(target, archived=true)` for your already-closed sessions). NEVER touch user-created sessions or sessions belonging to other conversations.
+  - **Session Roster Persistence**:
+    - Persist active/bound Pi sessions in the current conversation's artifact `pi-binding.md` as a roster table (`Workstream`, `sessionId`, `sessionFile`, `tag`, `cwd`, `Owned Scope`, `Status`, `Rework Count`) plus confirmed plan steps and dependencies.
+    - Prefer permanent `sessionId` (or `sessionFile`) over transient terminal `tag` so reopening after a PiDesk restart works seamlessly.
+    - If a previously bound session is closed when resuming, reopen it via `open_session(sessionId=..., activate=false)`.
 
 ## 2. Opening & Configuring Pi Sessions
 
@@ -93,5 +96,6 @@ When a background `wait` (or `wait-many`) command finishes and wakes AGY up:
      - If rework rounds reach `2` or a requirement ambiguity emerges: pause and escalate to the user with the concrete diff and blockers.
    - **If workstream passes**:
      - Update `pi-binding.md` roster status.
-     - If sibling parallel sessions are still running, let them continue (keep watchdog armed if needed); as soon as all prerequisites for a downstream/integration step settle, **automatically** dispatch the next step (reuse an appropriate existing session or open new parallel sessions as needed).
-     - If all steps are complete: run final cross-workstream integration/build verification, close temporary one-off sessions if appropriate, and present a concise final summary with files changed, verification evidence, and git commit/status.
+     - **Immediate cleanup or reuse**: If this worker session is finished and will NOT be reused for a downstream step, call `close_session(target, archive=true)` right away instead of leaving an idle terminal sitting in the sidebar. If a downstream step belongs to the same workstream, reuse this same live session directly.
+     - If sibling parallel sessions are still running, let them continue (keep watchdog armed if needed); as soon as all prerequisites for a downstream/integration step settle, **automatically** dispatch the next step (preferring reuse of an idle live session over spawning duplicates).
+     - If all steps are complete: run final cross-workstream integration/build verification, call `close_session(..., archive=true)` on every finished temporary/superseded session opened during this run (leaving only actively working sessions or a clearly named primary session the user intends to keep), and present a concise final summary with files changed, verification evidence, and git commit/status.

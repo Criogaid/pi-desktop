@@ -10,6 +10,7 @@ PiDesk is a **Windows multi-workspace, multi-session Pi desktop workbench**: it 
    - A live Pi process not embedded in the current PiDesk window may belong to an external terminal, another workflow, or an idle background agent waiting for its next turn.
    - Periodic scans (`ScanExternalTerms`) are strictly **read-only observation**. Never terminate processes or delete active status files during periodic polling.
    - Takeover of a conflicting session requires explicit user confirmation (or explicit caller refusal) and uses target-verified graceful shutdown (`action: "shutdown"` checking `pid`, `procStartMs`, `file`, `onlyIfIdle`, and `expires`).
+   - MCP `close_session` / `archive_session` must ONLY operate on MCP-created sessions (`CreatedByMcp` / `mcp-sessions.json`) and hard-refuse closing or archiving user-created sessions.
 
 2. **Never Mutate or Move Original Pi `.jsonl` Session Files**
    - Archiving is **metadata-only soft archive** stored in `%LOCALAPPDATA%\PiDesk\archived-sessions.json` (auto-unarchived when the session receives newer writes).

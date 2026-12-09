@@ -33,6 +33,9 @@ internal sealed class HostCommandRequest
 
     [JsonPropertyName("activate")]
     public bool? Activate { get; init; }
+
+    [JsonPropertyName("archive")]
+    public bool? Archive { get; init; }
 }
 
 internal sealed class HostCommandResult
@@ -74,6 +77,10 @@ internal sealed class HostCommandResult
     [JsonPropertyName("activated")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? Activated { get; set; }
+
+    [JsonPropertyName("archived")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? Archived { get; set; }
 
     [JsonPropertyName("alreadyOpen")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

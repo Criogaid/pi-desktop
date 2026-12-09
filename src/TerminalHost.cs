@@ -150,7 +150,7 @@ internal enum ExternalTakeoverResult { Clear, HasIdle, HasWorking, HasLiveWindow
 internal sealed record RestartTarget(string Key, string Cwd, TerminalKind Kind, string? SessionFile, bool WasActive);
 
 internal sealed record DetachedTerminal(
-    long Hwnd, string Tag, string Key, string Cwd, TerminalKind Kind, string? SessionFile, DateTime StartedAt);
+    long Hwnd, string Tag, string Key, string Cwd, TerminalKind Kind, string? SessionFile, DateTime StartedAt, bool CreatedByMcp = false);
 
 internal sealed record DetachedState(DetachedTerminal[] Terminals, string? ActiveKey);
 
@@ -339,12 +339,13 @@ internal sealed class TerminalWindow
     }
 
     public static TerminalWindow AttachExisting(
-        string key, string cwd, TerminalKind kind, string? sessionFile, string tag, DateTime startedAt, IntPtr hwnd)
+        string key, string cwd, TerminalKind kind, string? sessionFile, string tag, DateTime startedAt, IntPtr hwnd, bool createdByMcp = false)
     {
         return new TerminalWindow(key, cwd, kind, sessionFile, tag, startedAt)
         {
             Handle = hwnd,
             LaunchedAt = startedAt,
+            CreatedByMcp = createdByMcp,
         };
     }
 
@@ -354,6 +355,7 @@ internal sealed class TerminalWindow
     public string? SessionFile { get; set; }
     public string Tag { get; }
     public DateTime StartedAt { get; }
+    public bool CreatedByMcp { get; set; }
     public string Title => $"PiDesk:{Tag}";
     public IntPtr Handle { get; set; }
     public IntPtr Container { get; set; }
@@ -382,12 +384,8 @@ internal sealed class TerminalWindow
         var start = new ProcessStartInfo(alias) { UseShellExecute = false, WorkingDirectory = Cwd };
         start.Environment.Remove("PI_DESK_TERM");
         start.Environment.Remove("PI_DESK_WINDOW_TOKEN");
-        var args = new List<string> { "--window", "new" };
-        if (!PreserveBackground)
-        {
-            args.Add("--focus");
-        }
-        args.Add("new-tab");
+        // --focus 是 Windows Terminal 的「专注模式」（隐藏 WT 自身标签栏与标题栏），与抢前台焦点无关，后台创建也必须带上。
+        var args = new List<string> { "--window", "new", "--focus", "new-tab" };
         args.AddRange(new[]
         {
             "--startingDirectory", Cwd,
@@ -856,7 +854,7 @@ internal sealed class TerminalHost : HwndHost
         FocusActive();
     }
 
-    public string OpenSession(string? sessionFile, string cwd, bool activate = true, string? waitForCloseTag = null)
+    public string OpenSession(string? sessionFile, string cwd, bool activate = true, string? waitForCloseTag = null, bool createdByMcp = false)
     {
         var key = sessionFile ?? $"new:{Guid.NewGuid():N}";
         if (_windows.TryGetValue(key, out var existing))
@@ -868,7 +866,7 @@ internal sealed class TerminalHost : HwndHost
             }
             CloseKey(key);
         }
-        return OpenWindow(new TerminalWindow(key, cwd, TerminalKind.Session, sessionFile) { WaitForCloseTag = waitForCloseTag }, activate);
+        return OpenWindow(new TerminalWindow(key, cwd, TerminalKind.Session, sessionFile) { WaitForCloseTag = waitForCloseTag, CreatedByMcp = createdByMcp }, activate);
     }
 
     public string OpenShell(string cwd, bool activate = true, string? waitForCloseTag = null) =>
@@ -1084,6 +1082,7 @@ internal sealed class TerminalHost : HwndHost
             window.WorkingSince = status.WorkingSince;
             if (window.Kind != TerminalKind.Session || status.File is not { } file || !File.Exists(file)) continue;
             window.SessionFile = file;
+            if (window.CreatedByMcp) Sessions.MarkCreatedByMcp(file);
             if (visibleSessions?.Contains(file) != true || string.Equals(window.Key, file, StringComparison.OrdinalIgnoreCase) || _windows.ContainsKey(file)) continue;
 
             var oldKey = window.Key;
@@ -1445,6 +1444,9 @@ internal sealed class TerminalHost : HwndHost
         return null;
     }
 
+    public bool IsCreatedByMcp(string key) =>
+        _windows.TryGetValue(key, out var window) && !window.Exited && window.CreatedByMcp;
+
     public bool TryGetWindowInfo(string key, out string tag, out string cwd, out string? sessionFile, out bool starting, out bool open, out bool active)
     {
         if (_windows.TryGetValue(key, out var window) && !window.Exited)
@@ -1537,7 +1539,7 @@ internal sealed class TerminalHost : HwndHost
 
                 detachedWindows.Add(window);
                 detachedEntries.Add(new DetachedTerminal(
-                    hwnd.ToInt64(), window.Tag, window.Key, window.Cwd, window.Kind, window.SessionFile, window.StartedAt));
+                    hwnd.ToInt64(), window.Tag, window.Key, window.Cwd, window.Kind, window.SessionFile, window.StartedAt, window.CreatedByMcp));
             }
             else
             {
@@ -1668,7 +1670,7 @@ internal sealed class TerminalHost : HwndHost
             }
 
             var window = TerminalWindow.AttachExisting(
-                item.Key, item.Cwd, item.Kind, item.SessionFile, item.Tag, item.StartedAt, hwnd);
+                item.Key, item.Cwd, item.Kind, item.SessionFile, item.Tag, item.StartedAt, hwnd, item.CreatedByMcp);
             try
             {
                 EmbedHandle(window, hwnd);
@@ -1774,6 +1776,7 @@ internal sealed class TerminalHost : HwndHost
                     open = w.Handle != IntPtr.Zero,
                     workingSince = w.WorkingSince,
                     active = !_hostMinimized && ReferenceEquals(_active, w),
+                    createdByMcp = w.CreatedByMcp,
                 })
                 .ToArray();
 

@@ -49,11 +49,12 @@ public partial class BatchSessionDialog : Window
 
     private int? ResolveDays()
     {
+        if (DaysAllRadio.IsChecked == true) return 0;
         if (Days7Radio.IsChecked == true) return 7;
         if (Days14Radio.IsChecked == true) return 14;
         if (Days30Radio.IsChecked == true) return 30;
         if (Days90Radio.IsChecked == true) return 90;
-        if (int.TryParse(CustomDaysInput.Text.Trim(), out var parsed) && parsed >= 1 && parsed <= 36500)
+        if (int.TryParse(CustomDaysInput.Text.Trim(), out var parsed) && parsed >= 0 && parsed <= 36500)
             return parsed;
         return null;
     }
@@ -82,7 +83,7 @@ public partial class BatchSessionDialog : Window
         {
             _targets = new List<SessionItem>();
             _totalBytes = 0;
-            PreviewText.Text = "请输入有效的正整数天数（1 ～ 36500）。";
+            PreviewText.Text = "请输入有效的整数天数（0 ～ 36500，0 表示全部）。";
             PreviewText.Foreground = (Brush)FindResource("Warn");
             ConfirmButton.IsEnabled = false;
             return;
@@ -117,11 +118,14 @@ public partial class BatchSessionDialog : Window
         // 删除模式只统计磁盘上真实存在的文件，避免弹框说的数量和实际删掉的不一致。
         var actionCount = deleteMode ? candidates.Count : _targets.Count;
 
+        var scopeDesc = days.Value == 0 ? "全部" : $"{days.Value} 天前";
         if (actionCount == 0)
         {
             PreviewText.Text = deleteMode
-                ? $"没有符合条件的会话可删除（{days.Value} 天前{(onlyArchived ? "、已归档" : "")}、未打开）。"
-                : $"没有超过 {days.Value} 天未活跃的未打开会话需要归档。";
+                ? $"没有符合条件的会话可删除（{scopeDesc}{(onlyArchived ? "、已归档" : "")}、未打开）。"
+                : (days.Value == 0
+                    ? "没有未打开的未归档会话需要归档。"
+                    : $"没有超过 {days.Value} 天未活跃的未打开会话需要归档。");
             PreviewText.Foreground = (Brush)FindResource("Muted");
             ConfirmButton.Content = deleteMode ? "永久删除 (0)" : "确认归档 (0)";
             ConfirmButton.IsEnabled = false;
@@ -130,14 +134,16 @@ public partial class BatchSessionDialog : Window
         {
             var vanished = _targets.Count - actionCount;
             var vanishedHint = vanished > 0 ? $"，另有 {vanished} 个文件已不存在、自动跳过" : "";
-            PreviewText.Text = $"将永久删除 {actionCount} 个会话文件（共约 {FormatSize(totalBytes)}），已自动跳过正在打开或后台运行中的会话{vanishedHint}。此操作不可撤销！";
+            PreviewText.Text = $"将永久删除 {actionCount} 个{(onlyArchived ? "已归档" : "")}会话文件（{scopeDesc}，共约 {FormatSize(totalBytes)}），已自动跳过正在打开或后台运行中的会话{vanishedHint}。此操作不可撤销！";
             PreviewText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FCA5A5"));
             ConfirmButton.Content = $"永久删除 ({actionCount})";
             ConfirmButton.IsEnabled = true;
         }
         else
         {
-            PreviewText.Text = $"将归档 {actionCount} 个超过 {days.Value} 天未活跃的未打开会话（不删文件，随时可在「已归档」中查看或恢复）。";
+            PreviewText.Text = days.Value == 0
+                ? $"将归档全部 {actionCount} 个未打开会话（不删文件，随时可在「已归档」中查看或恢复）。"
+                : $"将归档 {actionCount} 个超过 {days.Value} 天未活跃的未打开会话（不删文件，随时可在「已归档」中查看或恢复）。";
             PreviewText.Foreground = (Brush)FindResource("Text");
             ConfirmButton.Content = $"确认归档 ({actionCount})";
             ConfirmButton.IsEnabled = true;

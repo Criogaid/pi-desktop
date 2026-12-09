@@ -1,6 +1,7 @@
 import { createInterface } from "node:readline";
 import {
   abortSession,
+  archiveSession,
   closeSession,
   configureSession,
   focusSession,
@@ -29,10 +30,15 @@ const SERVER_INSTRUCTIONS = `PiDesk MCP orchestration rules:
 5. Strict Non-Interference Boundaries (HARD RULES):
    - NEVER switch any Pi session's model without explicit user instruction.
    - NEVER call abort_session or intervene when Pi hits 503, 429, rate limits, or other API/server errors; leave retry/backoff entirely to Pi's built-in backoff plugin.
+   - NEVER close, abort, or archive user-created sessions (createdByMcp=false) or sessions opened by other conversations. You may ONLY close/archive sessions that THIS conversation itself created via open_session(cwd=...) (PiDesk host also hard-blocks closing/archiving user-created sessions).
    - Scope boundary: ONLY govern task direction, architecture, cost/compute efficiency, and code quality — NEVER interfere with server/API/account availability issues.
 6. Dynamic Interval Adjustment (ALWAYS <= 600s):
    - Confirmed making real progress on track (or waiting on API backoff): relax interval dynamically as appropriate, capped strictly at <= 10 min (600s).
-   - Slow/wasted runs, technical/direction problems detected, or just steered: tighten interval to 1-3 min (60-180s) until verified resolved.`;
+   - Slow/wasted runs, technical/direction problems detected, or just steered: tighten interval to 1-3 min (60-180s) until verified resolved.
+7. Mandatory Session Reuse & Lifecycle Cleanup (OWN SESSIONS ONLY — NO IDLE / -v2/-v3/-v4 CLUTTER):
+   - REUSE FIRST: For follow-up iterations, fixes, or next steps of the SAME workstream/topic, ALWAYS reuse the existing live Pi session via send_message (preserves context and avoids 10s+ WT/extension cold start). Do NOT spawn duplicate -v2/-v3/-v4 sessions for the same workstream unless the old context is genuinely polluted or a separate parallel workstream is required.
+   - RETIRE ONLY YOUR OWN SUPERSEDED & FINISHED WORKERS IMMEDIATELY: Whenever a one-off parallel worker that YOU created finishes and will not be reused, or an older attempt that YOU created is superseded by a newer session, IMMEDIATELY call close_session(target, archive=true) (or archive_session(target, archived=true) for your already-closed sessions) so idle WT terminals are closed and the sidebar stays clean (.jsonl history is preserved in Archived). NEVER close or archive user-created sessions or sessions belonging to other conversations.
+   - END-OF-TASK HYGIENE: Before concluding a multi-session orchestration run, audit ONLY the sessions THIS conversation created (recorded in pi-binding.md) and close+archive every finished temporary/superseded one; leave all user-created sessions untouched.`;
 
 const TOOLS = [
   {
@@ -253,14 +259,39 @@ const TOOLS = [
   },
   {
     name: "close_session",
-    description: "Close a live Pi terminal tab in PiDesk while preserving its persisted session history.",
+    description:
+      "Close a live MCP-created Pi terminal tab in PiDesk while preserving its persisted session history (PiDesk rejects closing user-created terminals). Set archive=true to also soft-archive the session out of PiDesk's main sidebar when retiring your own finished or superseded worker sessions.",
     inputSchema: {
       type: "object",
       required: ["target"],
       properties: {
         target: {
           type: "string",
-          description: "Target live session (sessionId, tag, shortId, or unique workspace/title).",
+          description: "Target live MCP-created session (sessionId, tag, shortId, or unique workspace/title).",
+        },
+        archive: {
+          type: "boolean",
+          description: "Also soft-archive this session out of PiDesk's main sidebar (default false; preserves .jsonl file).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "archive_session",
+    description:
+      "Soft-archive or unarchive an MCP-created Pi session (live or closed) in PiDesk (metadata-only, preserves .jsonl history; PiDesk rejects archiving user-created sessions). When archiving a live session, its terminal tab is closed first.",
+    inputSchema: {
+      type: "object",
+      required: ["target"],
+      properties: {
+        target: {
+          type: "string",
+          description: "Target MCP-created session (sessionId, tag, shortId, sessionFile, or unique workspace/title).",
+        },
+        archived: {
+          type: "boolean",
+          description: "True to archive (default), false to unarchive back into the main sidebar.",
         },
       },
       additionalProperties: false,
@@ -316,7 +347,9 @@ async function callTool(name, args = {}) {
     case "focus_session":
       return await focusSession(args.target);
     case "close_session":
-      return await closeSession(args.target);
+      return await closeSession(args.target, { archive: Boolean(args.archive) });
+    case "archive_session":
+      return await archiveSession(args.target, { archived: args.archived !== false });
     default:
       throw new Error(`Unknown tool: ${name}`);
   }

@@ -1,5 +1,6 @@
 import {
   abortSession,
+  archiveSession,
   closeSession,
   configureSession,
   focusSession,
@@ -47,7 +48,7 @@ function parseFlags(args) {
   const positional = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === "--json" || a === "--all" || a === "--activate" || a === "--no-expand") {
+    if (a === "--json" || a === "--all" || a === "--activate" || a === "--no-expand" || a === "--archive" || a === "--unarchive") {
       flags[a.slice(2)] = true;
     } else if (a.startsWith("--") && i + 1 < args.length) {
       flags[a.slice(2)] = args[++i];
@@ -71,7 +72,8 @@ function usage() {
   node pidesk-ctl.mjs wait-many <target[@afterSeq]> [<target[@afterSeq]> ...] [--mode all|any] [--timeout ms] [--turns N] [--json]
   node pidesk-ctl.mjs abort <target> [--json]
   node pidesk-ctl.mjs focus <target> [--json]
-  node pidesk-ctl.mjs close <target> [--json]`);
+  node pidesk-ctl.mjs close <target> [--archive] [--json]
+  node pidesk-ctl.mjs archive <target> [--unarchive] [--json]`);
 }
 
 async function main() {
@@ -266,8 +268,28 @@ async function main() {
       usage();
       process.exit(1);
     }
-    const result = await closeSession(positional[0]);
-    console.log(jsonOut ? JSON.stringify(result, null, 2) : `Closed ${result.session.shortId}.`);
+    const archive = Boolean(flags.archive);
+    const result = await closeSession(positional[0], { archive });
+    console.log(
+      jsonOut
+        ? JSON.stringify(result, null, 2)
+        : `Closed ${result.session.shortId}${archive ? " and archived" : ""}.`,
+    );
+    return;
+  }
+
+  if (cmd === "archive") {
+    if (positional.length < 1) {
+      usage();
+      process.exit(1);
+    }
+    const archived = !flags.unarchive;
+    const result = await archiveSession(positional[0], { archived });
+    console.log(
+      jsonOut
+        ? JSON.stringify(result, null, 2)
+        : `${archived ? "Archived" : "Unarchived"} ${result.session.shortId}.`,
+    );
     return;
   }
 

@@ -44,6 +44,7 @@ public static class Sessions
 
     private static readonly object Sync = new();
     private static readonly object ArchivedSync = new();
+    private static readonly object McpCreatedSync = new();
     private static readonly string IndexPath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PiDesk", "session-index.json");
 
@@ -55,15 +56,21 @@ public static class Sessions
     private static readonly string ArchivedPath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PiDesk", "archived-sessions.json");
 
+    private static readonly string McpCreatedPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PiDesk", "mcp-sessions.json");
+
     private static readonly Dictionary<string, string> Names = LoadNames();
     private static readonly Dictionary<string, DateTime> Archived = LoadArchived();
+    private static readonly HashSet<string> McpCreated = LoadMcpCreated();
     private static readonly TimeSpan IndexFlushInterval = TimeSpan.FromSeconds(15);
     private static DateTime _lastIndexFlushUtc = DateTime.MinValue;
     private static bool _namesDirty;
     private static bool _archivedDirty;
+    private static bool _mcpCreatedDirty;
     private static bool _indexDirty;
     private static bool _legacyTrashMigrated;
     private static bool _archivedLoadUnreliable;
+    private static bool _mcpCreatedLoadUnreliable;
 
     public static string AgentDir => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".pi", "agent");
@@ -182,6 +189,23 @@ public static class Sessions
         }
     }
 
+    public static bool IsCreatedByMcp(string? file)
+    {
+        if (string.IsNullOrWhiteSpace(file)) return false;
+        lock (McpCreatedSync) return McpCreated.Contains(file);
+    }
+
+    public static void MarkCreatedByMcp(string file)
+    {
+        if (string.IsNullOrWhiteSpace(file)) return;
+        lock (McpCreatedSync)
+        {
+            if (!McpCreated.Add(file)) return;
+            _mcpCreatedDirty = true;
+            FlushMcpCreatedLocked();
+        }
+    }
+
     public static List<SessionItem> SelectBatchTargets(
         IEnumerable<WorkspaceItem> workspaces,
         int days,
@@ -191,14 +215,14 @@ public static class Sessions
     {
         lock (ArchivedSync)
         {
-            var cutoff = DateTime.Now.AddDays(-days);
+            var cutoff = days > 0 ? DateTime.Now.AddDays(-days) : (DateTime?)null;
             var list = new List<SessionItem>();
             foreach (var workspace in workspaces)
             {
                 foreach (var session in workspace.Sessions)
                 {
                     if (openFiles.Contains(session.File)) continue;
-                    if (session.UpdatedAt >= cutoff) continue;
+                    if (cutoff is { } limit && session.UpdatedAt >= limit) continue;
                     var isArchived = Archived.ContainsKey(session.File);
                     if (!permanentDelete)
                     {
@@ -324,6 +348,10 @@ public static class Sessions
         lock (ArchivedSync)
         {
             if (Archived.Remove(file)) _archivedDirty = true;
+        }
+        lock (McpCreatedSync)
+        {
+            if (McpCreated.Remove(file)) _mcpCreatedDirty = true;
         }
         if (Names.Remove(file)) _namesDirty = true;
     }
@@ -654,6 +682,16 @@ public static class Sessions
                 _archivedDirty = true;
             }
         }
+
+        lock (McpCreatedSync)
+        {
+            var staleMcp = McpCreated.Where(k => CanPrunePath(k, seenFiles, scannedDirs)).ToList();
+            foreach (var k in staleMcp)
+            {
+                McpCreated.Remove(k);
+                _mcpCreatedDirty = true;
+            }
+        }
     }
 
     /// 把旧版物理归档到 sessions-trash 里的 .jsonl 迁回 sessions 目录并标记为软归档，
@@ -897,12 +935,59 @@ public static class Sessions
         return map;
     }
 
+    private static void FlushMcpCreated()
+    {
+        lock (McpCreatedSync) FlushMcpCreatedLocked();
+    }
+
+    private static bool FlushMcpCreatedLocked()
+    {
+        if (!_mcpCreatedDirty) return true;
+        if (_mcpCreatedLoadUnreliable) return false;
+        try
+        {
+            var dir = Path.GetDirectoryName(McpCreatedPath)!;
+            Directory.CreateDirectory(dir);
+            var temp = $"{McpCreatedPath}.{Environment.ProcessId}.tmp";
+            File.WriteAllText(temp, JsonSerializer.Serialize(McpCreated.ToArray()));
+            File.Move(temp, McpCreatedPath, overwrite: true);
+            _mcpCreatedDirty = false;
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    private static HashSet<string> LoadMcpCreated()
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            var parsed = JsonSerializer.Deserialize<string[]>(File.ReadAllText(McpCreatedPath));
+            if (parsed is null) throw new JsonException("MCP 会话归属清单为空。");
+            foreach (var path in parsed)
+            {
+                if (!string.IsNullOrWhiteSpace(path)) set.Add(path);
+            }
+        }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            _mcpCreatedLoadUnreliable = true;
+            TerminalWindow.Log($"无法读取 MCP 会话归属清单，保留原文件：{error.Message}");
+        }
+        return set;
+    }
+
     public static void FlushAll()
     {
         lock (Sync)
         {
             FlushNames();
             FlushArchived();
+            FlushMcpCreated();
             FlushIndex(force: true);
         }
     }

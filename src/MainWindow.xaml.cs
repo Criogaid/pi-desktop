@@ -2791,7 +2791,7 @@ public partial class MainWindow : Window
                     return new HostCommandResult { Ok = false, Action = "open_session", Error = err };
                 }
             }
-            var key = Terminal.OpenSession(resolvedFile, cwd, activate);
+            var key = Terminal.OpenSession(resolvedFile, cwd, activate, createdByMcp: resolvedFile is null || Sessions.IsCreatedByMcp(resolvedFile));
             if (key.Length == 0)
             {
                 return new HostCommandResult { Ok = false, Action = "open_session", Error = "open_failed" };
@@ -2879,6 +2879,20 @@ public partial class MainWindow : Window
                 };
             }
 
+            if (!Terminal.IsCreatedByMcp(foundKey))
+            {
+                return new HostCommandResult
+                {
+                    Ok = false,
+                    Action = "close_session",
+                    Error = "cannot_close_user_session: only sessions created by MCP can be closed via MCP",
+                    Key = foundKey,
+                    Tag = tag,
+                    Cwd = cwd,
+                    SessionFile = sessionFile ?? resolvedFile,
+                };
+            }
+
             Terminal.CloseKey(foundKey);
             if (string.Equals(_activeKey, foundKey, StringComparison.OrdinalIgnoreCase)
                 || (sessionFile is not null && string.Equals(_activeFile, sessionFile, StringComparison.OrdinalIgnoreCase)))
@@ -2887,6 +2901,32 @@ public partial class MainWindow : Window
                 _activeFile = null;
                 SetHeader("未打开会话", "");
                 ShowHint(sessionFile is null ? "终端已关闭。" : "终端已关闭，点左侧会话可继续。");
+            }
+
+            var targetFile = sessionFile ?? resolvedFile;
+            if (targetFile is not null) Sessions.MarkCreatedByMcp(targetFile);
+            bool? archivedState = null;
+            if (req.Archive == true && targetFile is not null)
+            {
+                DateTime? updatedAt = null;
+                try { if (File.Exists(targetFile)) updatedAt = File.GetLastWriteTimeUtc(targetFile); } catch { }
+                if (!Sessions.SetArchived(targetFile, true, updatedAt))
+                {
+                    RefreshUi(force: true);
+                    return new HostCommandResult
+                    {
+                        Ok = false,
+                        Action = "close_session",
+                        Error = "archive_save_failed",
+                        Key = foundKey,
+                        Tag = tag,
+                        Cwd = cwd,
+                        SessionFile = targetFile,
+                        ActiveKey = _activeKey,
+                        OpenCount = Terminal.OpenKeys().Count(),
+                    };
+                }
+                archivedState = true;
             }
             RefreshUi(force: true);
 
@@ -2897,7 +2937,98 @@ public partial class MainWindow : Window
                 Key = foundKey,
                 Tag = tag,
                 Cwd = cwd,
-                SessionFile = sessionFile,
+                SessionFile = targetFile,
+                Archived = archivedState,
+                ActiveKey = _activeKey,
+                OpenCount = Terminal.OpenKeys().Count(),
+            };
+        }
+
+        if (action == "archive_session")
+        {
+            var archive = req.Archive ?? true;
+            string? resolvedFile = null;
+            if (!string.IsNullOrWhiteSpace(req.SessionFile))
+            {
+                resolvedFile = Path.GetFullPath(req.SessionFile.Trim());
+            }
+            else if (!string.IsNullOrWhiteSpace(req.SessionId))
+            {
+                var targetId = req.SessionId.Trim();
+                var matched = MatchSessionById(_loaded.SelectMany(w => w.Sessions).ToList(), targetId, out var ambiguous);
+                if (ambiguous)
+                    return new HostCommandResult { Ok = false, Action = "archive_session", Error = $"ambiguous_session_id: {targetId}" };
+                if (matched is null)
+                {
+                    matched = MatchSessionById(Sessions.Load().SelectMany(w => w.Sessions).ToList(), targetId, out ambiguous);
+                    if (ambiguous)
+                        return new HostCommandResult { Ok = false, Action = "archive_session", Error = $"ambiguous_session_id: {targetId}" };
+                }
+                resolvedFile = matched?.File;
+            }
+
+            var foundKey = Terminal.FindKeyByTarget(req.Tag, req.Key, resolvedFile);
+            string? liveTag = null;
+            string? liveCwd = null;
+            string? liveFile = null;
+            if (foundKey is not null)
+                Terminal.TryGetWindowInfo(foundKey, out liveTag, out liveCwd, out liveFile, out _, out _, out _);
+
+            var targetFile = resolvedFile ?? liveFile;
+            if (string.IsNullOrWhiteSpace(targetFile))
+            {
+                return new HostCommandResult { Ok = false, Action = "archive_session", Error = "session_not_found" };
+            }
+
+            var ownedByMcp = foundKey is not null
+                ? Terminal.IsCreatedByMcp(foundKey)
+                : Sessions.IsCreatedByMcp(targetFile);
+            if (!ownedByMcp)
+            {
+                return new HostCommandResult
+                {
+                    Ok = false,
+                    Action = "archive_session",
+                    Error = "cannot_archive_user_session: only sessions created by MCP can be archived via MCP",
+                    Key = foundKey,
+                    Tag = liveTag,
+                    Cwd = liveCwd,
+                    SessionFile = targetFile,
+                };
+            }
+
+            if (archive && foundKey is not null)
+            {
+                Sessions.MarkCreatedByMcp(targetFile);
+                Terminal.CloseKey(foundKey);
+                if (string.Equals(_activeKey, foundKey, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(_activeFile, targetFile, StringComparison.OrdinalIgnoreCase))
+                {
+                    _activeKey = null;
+                    _activeFile = null;
+                    SetHeader("未打开会话", "");
+                    ShowHint("会话已关闭并归档。");
+                }
+            }
+
+            DateTime? updatedAt = null;
+            try { if (File.Exists(targetFile)) updatedAt = File.GetLastWriteTimeUtc(targetFile); } catch { }
+            if (!Sessions.SetArchived(targetFile, archive, updatedAt))
+            {
+                RefreshUi(force: true);
+                return new HostCommandResult { Ok = false, Action = "archive_session", Error = "archive_save_failed", SessionFile = targetFile };
+            }
+            RefreshUi(force: true);
+
+            return new HostCommandResult
+            {
+                Ok = true,
+                Action = "archive_session",
+                Key = foundKey,
+                Tag = liveTag,
+                Cwd = liveCwd,
+                SessionFile = targetFile,
+                Archived = archive,
                 ActiveKey = _activeKey,
                 OpenCount = Terminal.OpenKeys().Count(),
             };

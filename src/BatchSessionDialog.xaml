@@ -20,7 +20,7 @@
       <Setter Property="BorderBrush" Value="{StaticResource BorderStrong}" />
       <Setter Property="BorderThickness" Value="1" />
       <Setter Property="Padding" Value="11,5" />
-      <Setter Property="Margin" Value="0,0,6,0" />
+      <Setter Property="Margin" Value="0,0,6,6" />
       <Setter Property="Cursor" Value="Hand" />
       <Setter Property="FocusVisualStyle" Value="{x:Null}" />
       <Setter Property="Template">
@@ -84,6 +84,7 @@
   <StackPanel Margin="20,16,20,18">
     <TextBlock Text="时间范围（最后活跃早于）" FontSize="13.5" Foreground="{StaticResource Muted}" Margin="0,0,0,8" />
     <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+      <RadioButton x:Name="DaysAllRadio" Style="{StaticResource DayChip}" Content="全部" GroupName="Days" Checked="OnOptionChanged" />
       <RadioButton x:Name="Days7Radio" Style="{StaticResource DayChip}" Content="7 天前" GroupName="Days" Checked="OnOptionChanged" />
       <RadioButton x:Name="Days14Radio" Style="{StaticResource DayChip}" Content="14 天前" GroupName="Days" IsChecked="True" Checked="OnOptionChanged" />
       <RadioButton x:Name="Days30Radio" Style="{StaticResource DayChip}" Content="30 天前" GroupName="Days" Checked="OnOptionChanged" />
@@ -91,14 +92,14 @@
       <RadioButton x:Name="DaysCustomRadio" Style="{StaticResource DayChip}" Content="自定义" GroupName="Days" Checked="OnOptionChanged" />
     </WrapPanel>
 
-    <StackPanel x:Name="CustomDaysPanel" Orientation="Horizontal" Margin="0,10,0,0" Visibility="Collapsed" VerticalAlignment="Center">
+    <StackPanel x:Name="CustomDaysPanel" Orientation="Horizontal" Margin="0,4,0,0" Visibility="Collapsed" VerticalAlignment="Center">
       <TextBlock Text="早于" VerticalAlignment="Center" Foreground="{StaticResource Muted}" Margin="0,0,8,0" />
       <TextBox x:Name="CustomDaysInput" Width="72" Height="30" Text="14"
                Background="{StaticResource SearchBackground}" Foreground="{StaticResource Text}"
                BorderBrush="{StaticResource SearchBorder}" BorderThickness="1"
                VerticalContentAlignment="Center" Padding="8,0" CaretBrush="{StaticResource Text}"
                TextChanged="OnCustomDaysChanged" />
-      <TextBlock Text="天前（至少 1 天）" VerticalAlignment="Center" Foreground="{StaticResource Muted}" Margin="8,0,0,0" />
+      <TextBlock Text="天前（0 表示全部）" VerticalAlignment="Center" Foreground="{StaticResource Muted}" Margin="8,0,0,0" />
     </StackPanel>
 
     <TextBlock Text="操作类型" FontSize="13.5" Foreground="{StaticResource Muted}" Margin="0,16,0,6" />

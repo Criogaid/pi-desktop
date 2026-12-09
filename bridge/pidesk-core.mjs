@@ -329,6 +329,7 @@ export function collectLiveSessions({ includeLegacy = true } = {}) {
         starting: Boolean(t.starting),
         open: Boolean(t.open),
         active: Boolean(t.active),
+        createdByMcp: Boolean(t.createdByMcp),
         workingSince: t.workingSince || null,
         turnSeq: 0,
         lastSettledAt: null,
@@ -573,6 +574,7 @@ export function collectLiveSessions({ includeLegacy = true } = {}) {
       model: s.model ?? meta.lastModel ?? null,
       thinkingLevel: s.thinkingLevel ?? null,
       active: s.active,
+      createdByMcp: Boolean(s.createdByMcp),
       trackedByHost,
       orphaned,
       ...(duplicateLiveCount > 1 ? { duplicateLiveCount } : {}),
@@ -1105,7 +1107,7 @@ export async function focusSession(target) {
   return { session, receipt };
 }
 
-export async function closeSession(target) {
+export async function closeSession(target, { archive = false } = {}) {
   const session = resolveSession(target);
   const receipt = await sendHostCommand({
     action: "close_session",
@@ -1113,6 +1115,20 @@ export async function closeSession(target) {
     key: session.key,
     sessionFile: session.sessionFile,
     sessionId: session.sessionId,
+    archive: Boolean(archive),
+  });
+  return { session, receipt };
+}
+
+export async function archiveSession(target, { archived = true } = {}) {
+  const session = resolveSession(target, { includeClosed: true });
+  const receipt = await sendHostCommand({
+    action: "archive_session",
+    tag: session.tag,
+    key: session.key,
+    sessionFile: session.sessionFile,
+    sessionId: session.sessionId,
+    archive: Boolean(archived),
   });
   return { session, receipt };
 }
