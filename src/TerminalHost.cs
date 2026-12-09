@@ -160,8 +160,115 @@ internal static class Shell
     }
     public static string Launcher { get; } = Path.Combine(AgentDir, "bin", "pi-launcher.js");
 
-    /// 直接解析托管 Pi 的最终 CLI 入口（跳过 pi-launcher.js 的二次 node.exe spawnSync，每次开会话省 ~115ms），失败时回退到 Launcher。
-    public static (string ScriptPath, string? ManagedInstallRoot) ResolvePiEntry()
+    private static IEnumerable<string> CandidateBinDirs()
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var pathSources = new[]
+        {
+            Environment.GetEnvironmentVariable("PATH"),
+            Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.User),
+            Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.Machine),
+        };
+        foreach (var raw in pathSources)
+        {
+            if (string.IsNullOrEmpty(raw)) continue;
+            foreach (var entry in raw.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                var dir = entry.Trim().Trim('"');
+                if (dir.Length > 0 && seen.Add(dir)) yield return dir;
+            }
+        }
+
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        var programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        var extras = new[]
+        {
+            Path.Combine(localApp, "mise", "shims"),
+            Path.Combine(home, ".local", "share", "mise", "shims"),
+            Path.Combine(appData, "npm"),
+            Path.Combine(localApp, "Volta", "bin"),
+            Path.Combine(home, "scoop", "shims"),
+            Path.Combine(localApp, "pnpm"),
+            Path.Combine(home, ".bun", "bin"),
+            Path.Combine(localApp, "mise", "bin"),
+            Path.Combine(home, ".local", "bin"),
+            Path.Combine(programFiles, "nodejs"),
+        };
+        foreach (var dir in extras)
+        {
+            if (!string.IsNullOrEmpty(dir) && seen.Add(dir)) yield return dir;
+        }
+    }
+
+    private static string? FindExecutableInPaths(params string[] fileNames)
+    {
+        foreach (var dir in CandidateBinDirs())
+        {
+            foreach (var name in fileNames)
+            {
+                var candidate = Path.Combine(dir, name);
+                if (File.Exists(candidate)) return candidate;
+            }
+        }
+        return null;
+    }
+
+    /// 统一解析 Pi 启动命令（多级回退，兼容托管版、标准 npm -g、mise/volta/scoop/pnpm/bun 以及自定义环境变量 PI_DESK_PI_BIN）。
+    public static (string Executable, string[] PrefixArgs, string? ManagedInstallRoot) ResolvePiCommand()
+    {
+        var customBin = Environment.GetEnvironmentVariable("PI_DESK_PI_BIN")?.Trim().Trim('"');
+        if (!string.IsNullOrEmpty(customBin) && File.Exists(customBin))
+        {
+            return BuildCommandForFile(customBin, managedInstallRoot: null);
+        }
+
+        var nodePath = ResolveNode();
+        if (nodePath is not null)
+        {
+            // 1. 优先直连托管版 Pi 的 bundle CLI（省去 pi-launcher.js 二次 node 启动 ~115ms）
+            var (managedCli, installRoot) = TryResolveManagedCli();
+            if (managedCli is not null)
+                return (nodePath, [managedCli], installRoot);
+
+            // 2. 托管版 pi-launcher.js
+            if (File.Exists(Launcher))
+                return (nodePath, [Launcher], null);
+        }
+
+        // 3. 通用 PATH / mise / volta / npm / scoop / pnpm shims 中的 pi 命令
+        var piBin = FindExecutableInPaths("pi.exe", "pi.cmd", "pi.bat");
+        if (piBin is not null)
+            return BuildCommandForFile(piBin, managedInstallRoot: null);
+
+        // 4. 若用户用 mise 安装但未将 shims 加入 PATH，通过 mise exec 激活环境调用 pi
+        var miseExe = FindExecutableInPaths("mise.exe");
+        if (miseExe is not null)
+            return (miseExe, ["exec", "--", "pi"], null);
+
+        throw new FileNotFoundException(
+            "找不到可执行的 pi 命令。请确认已安装 Pi 且 `pi` 位于 PATH 或 mise/npm shims 目录中（也可设置环境变量 PI_DESK_PI_BIN 指定路径）。",
+            Launcher);
+    }
+
+    private static (string Executable, string[] PrefixArgs, string? ManagedInstallRoot) BuildCommandForFile(string filePath, string? managedInstallRoot)
+    {
+        var ext = Path.GetExtension(filePath);
+        if (ext.Equals(".cmd", StringComparison.OrdinalIgnoreCase) || ext.Equals(".bat", StringComparison.OrdinalIgnoreCase))
+        {
+            var cmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+            return (cmd, ["/c", filePath], managedInstallRoot);
+        }
+        if (ext.Equals(".js", StringComparison.OrdinalIgnoreCase) || ext.Equals(".mjs", StringComparison.OrdinalIgnoreCase) || ext.Equals(".cjs", StringComparison.OrdinalIgnoreCase))
+        {
+            var node = ResolveNode() ?? throw new FileNotFoundException("找不到 node.exe，无法运行 JS 入口。", filePath);
+            return (node, [filePath], managedInstallRoot);
+        }
+        return (filePath, Array.Empty<string>(), managedInstallRoot);
+    }
+
+    private static (string? CliPath, string? ManagedInstallRoot) TryResolveManagedCli()
     {
         try
         {
@@ -201,34 +308,11 @@ internal static class Shell
         }
         catch
         {
-            // 回退到 pi-launcher.js
         }
-        return (Launcher, null);
+        return (null, null);
     }
 
-    public static string? ResolveNode()
-    {
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var pathSources = new[]
-        {
-            Environment.GetEnvironmentVariable("PATH"),
-            Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.User),
-            Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.Machine),
-        };
-        foreach (var raw in pathSources)
-        {
-            if (string.IsNullOrEmpty(raw)) continue;
-            foreach (var entry in raw.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-            {
-                var dir = entry.Trim().Trim('"');
-                if (dir.Length == 0) continue;
-                var candidate = Path.Combine(dir, "node.exe");
-                if (seen.Add(candidate) && File.Exists(candidate)) return candidate;
-            }
-        }
-        var programFiles = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe");
-        return File.Exists(programFiles) ? programFiles : null;
-    }
+    public static string? ResolveNode() => FindExecutableInPaths("node.exe");
 }
 
 internal sealed class TerminalWindow
@@ -344,10 +428,12 @@ internal sealed class TerminalWindow
             start.Environment["PI_DESK"] = "1";
             start.Environment["PI_OFFLINE"] = "1";
             start.Environment["PI_DESK_WINDOW_TOKEN"] = Tag;
-            var (entryScript, managedInstallRoot) = Shell.ResolvePiEntry();
+            var (piExe, prefixArgs, managedInstallRoot) = Shell.ResolvePiCommand();
             if (!string.IsNullOrEmpty(managedInstallRoot))
                 start.Environment["PI_MANAGED_INSTALL_ROOT"] = managedInstallRoot;
-            args.AddRange(new[] { Shell.Node, entryScript, "--extension", extension });
+            args.Add(piExe);
+            args.AddRange(prefixArgs);
+            args.AddRange(new[] { "--extension", extension });
             if (SessionFile is not null) args.AddRange(new[] { "--session", SessionFile });
         }
         foreach (var arg in args) start.ArgumentList.Add(arg.Replace(";", "\\;", StringComparison.Ordinal));
@@ -1070,7 +1156,7 @@ internal sealed class TerminalHost : HwndHost
     private bool ScanExternalTerms(bool force = false, bool allowAutoKill = true)
     {
         var now = DateTime.UtcNow;
-        if (!force && now - _lastExternalScanUtc < TimeSpan.FromSeconds(1.5)) return true;
+        if (!force && now - _lastExternalScanUtc < TimeSpan.FromSeconds(4)) return true;
 
         if (!Directory.Exists(TermsDir))
         {
@@ -1126,7 +1212,12 @@ internal sealed class TerminalHost : HwndHost
                 && cached.Length == info.Length
                 && cached.LastWriteTimeUtc == info.LastWriteTimeUtc)
             {
-                if (cached.KnownDead) continue;
+                if (cached.KnownDead)
+                {
+                    if (now - info.LastWriteTimeUtc >= TimeSpan.FromHours(1))
+                        TryCleanupStaleTermFile(path);
+                    continue;
+                }
                 status = cached.Status;
             }
             else
@@ -1139,7 +1230,12 @@ internal sealed class TerminalHost : HwndHost
                 }
                 var deadInitially = !status.Alive || status.Pid is null || string.IsNullOrEmpty(status.File);
                 _termFileCache[path] = new CachedTermFile(info.Length, info.LastWriteTimeUtc, status, deadInitially);
-                if (deadInitially) continue;
+                if (deadInitially)
+                {
+                    if (now - info.LastWriteTimeUtc >= TimeSpan.FromHours(1))
+                        TryCleanupStaleTermFile(path);
+                    continue;
+                }
             }
 
             if (status is null || !status.Alive || status.Pid is not { } pid || string.IsNullOrEmpty(status.File))
@@ -1148,6 +1244,8 @@ internal sealed class TerminalHost : HwndHost
             if (!IsVerifiedPiNodeProcess(pid, status.ProcStartMs, info.LastWriteTimeUtc))
             {
                 _termFileCache[path] = new CachedTermFile(info.Length, info.LastWriteTimeUtc, status, KnownDead: true);
+                if (now - info.LastWriteTimeUtc >= TimeSpan.FromHours(1))
+                    TryCleanupStaleTermFile(path);
                 continue;
             }
 
@@ -1179,6 +1277,18 @@ internal sealed class TerminalHost : HwndHost
         foreach (var stale in _termFileCache.Keys.Where(k => !seenTermPaths.Contains(k)).ToList())
             _termFileCache.Remove(stale);
         return true;
+    }
+
+    private void TryCleanupStaleTermFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path)) File.Delete(path);
+            _termFileCache.Remove(path);
+        }
+        catch
+        {
+        }
     }
 
     private void CheckDuplicates()

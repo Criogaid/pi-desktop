@@ -30,6 +30,12 @@ public enum SessionStatus { Closed, Starting, Idle, Working }
 /// 会话行（也兼容还没落盘的 PI 新会话 / SH 普通终端）。
 public sealed class SessionVm : INotifyPropertyChanged
 {
+    private string _caption = "";
+    private string _tooltipText = "";
+    private bool _active;
+    private bool _archived;
+    private bool _hasOrphanWorking;
+    private SessionStatus _status;
     private string _timeText = "";
 
     public required string Key { get; init; }
@@ -38,15 +44,41 @@ public sealed class SessionVm : INotifyPropertyChanged
 
     public required string Cwd { get; init; }
 
-    public string Caption { get; set; } = "";
+    public string Caption
+    {
+        get => _caption;
+        set { if (_caption == value) return; _caption = value; OnPropertyChanged(nameof(Caption)); }
+    }
 
-    public string TooltipText { get; set; } = "";
+    public string TooltipText
+    {
+        get => _tooltipText;
+        set { if (_tooltipText == value) return; _tooltipText = value; OnPropertyChanged(nameof(TooltipText)); }
+    }
 
-    public bool Active { get; set; }
+    public bool Active
+    {
+        get => _active;
+        set { if (_active == value) return; _active = value; OnPropertyChanged(nameof(Active)); }
+    }
 
-    public bool Archived { get; set; }
+    public bool Archived
+    {
+        get => _archived;
+        set
+        {
+            if (_archived == value) return;
+            _archived = value;
+            OnPropertyChanged(nameof(Archived));
+            OnPropertyChanged(nameof(ArchiveTip));
+        }
+    }
 
-    public bool HasOrphanWorking { get; set; }
+    public bool HasOrphanWorking
+    {
+        get => _hasOrphanWorking;
+        set { if (_hasOrphanWorking == value) return; _hasOrphanWorking = value; OnPropertyChanged(nameof(HasOrphanWorking)); }
+    }
 
     public string ArchiveTip => Archived ? "取消归档" : "归档会话";
 
@@ -60,7 +92,18 @@ public sealed class SessionVm : INotifyPropertyChanged
 
     public string CloseTip => IsPending ? "关闭终端" : "关闭终端（保留会话记录）";
 
-    public SessionStatus Status { get; set; }
+    public SessionStatus Status
+    {
+        get => _status;
+        set
+        {
+            if (_status == value) return;
+            _status = value;
+            OnPropertyChanged(nameof(Status));
+            OnPropertyChanged(nameof(IsRunning));
+            OnPropertyChanged(nameof(StateTip));
+        }
+    }
 
     public string StateTip => Status switch
     {
@@ -81,26 +124,57 @@ public sealed class SessionVm : INotifyPropertyChanged
         {
             if (_timeText == value) return;
             _timeText = value;
-            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(TimeText)));
+            OnPropertyChanged(nameof(TimeText));
         }
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
+
+    private void OnPropertyChanged(string name) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 }
 
-public sealed class WorkspaceRowVm
+public sealed class WorkspaceRowVm : INotifyPropertyChanged
 {
+    private string _chevronGeometry = "";
+    private CountsVm _counts = new();
+    private bool _active;
+    private bool _expanded = true;
+
     public required string Cwd { get; init; }
 
     public required string Name { get; init; }
 
-    public required string ChevronGeometry { get; init; }
+    public required string ChevronGeometry
+    {
+        get => _chevronGeometry;
+        set { if (_chevronGeometry == value) return; _chevronGeometry = value; PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ChevronGeometry))); }
+    }
 
-    public CountsVm Counts { get; set; } = new();
+    public CountsVm Counts
+    {
+        get => _counts;
+        set
+        {
+            if (_counts.Run == value.Run && _counts.Open == value.Open) return;
+            _counts = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Counts)));
+        }
+    }
 
-    public bool Active { get; set; }
+    public bool Active
+    {
+        get => _active;
+        set { if (_active == value) return; _active = value; PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Active))); }
+    }
 
-    public bool Expanded { get; set; } = true;
+    public bool Expanded
+    {
+        get => _expanded;
+        set { if (_expanded == value) return; _expanded = value; PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Expanded))); }
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
 }
 
 public sealed class LoadMoreRowVm
@@ -217,10 +291,12 @@ public partial class MainWindow : Window
     private static extern int GetSystemMetricsForDpi(int index, uint dpi);
 
     private readonly DispatcherTimer _refresh = new() { Interval = TimeSpan.FromSeconds(4) };
-    private readonly DispatcherTimer _watchDebounce = new() { Interval = TimeSpan.FromMilliseconds(250) };
+    private readonly DispatcherTimer _watchDebounce = new() { Interval = TimeSpan.FromMilliseconds(600) };
     private readonly DispatcherTimer _clock = new() { Interval = TimeSpan.FromSeconds(1) };
     private FileSystemWatcher? _sessionsWatcher;
     private readonly Dictionary<string, SessionVm> _vms = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, WorkspaceRowVm> _wsRowVms = new(StringComparer.OrdinalIgnoreCase);
+    private List<string> _lastRenderedRowKeys = new();
     private readonly Dictionary<string, int> _workspaceLimits = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _collapsed = new(StringComparer.OrdinalIgnoreCase);
     private const int DefaultSessionsPerWorkspace = 15;
@@ -777,7 +853,7 @@ public partial class MainWindow : Window
                 if (_isDragging) return;
                 _loaded = loaded;
                 _hasFullSessionScan = true;
-                SyncTerminals();
+                SyncTerminals(forceExternalScan: false);
 
                 // 当前看着的终端如果自己退出了（比如用户在 pi 里连按两次 Ctrl+D），回到提示态
                 if (RestartAllMenuItem.IsEnabled && _activeKey is not null && !Terminal.IsOpen(_activeKey) && !Terminal.IsStarting(_activeKey))
@@ -1020,19 +1096,7 @@ public partial class MainWindow : Window
             {
                 var ws = group.First().Workspace;
                 var counts = fullCountsByCwd.GetValueOrDefault(ws.Cwd);
-                rows.Add(new WorkspaceRowVm
-                {
-                    Cwd = ws.Cwd,
-                    Name = ws.Name,
-                    ChevronGeometry = ChevronExpanded,
-                    Counts = new CountsVm
-                    {
-                        Run = counts.Run.ToString(CultureInfo.InvariantCulture),
-                        Open = counts.Open.ToString(CultureInfo.InvariantCulture),
-                    },
-                    Active = false,
-                    Expanded = true,
-                });
+                rows.Add(GetOrUpdateWorkspaceRow(ws.Cwd, ws.Name, ChevronExpanded, counts.Run, counts.Open, active: false, expanded: true));
                 workspaceCount += 1;
                 foreach (var entry in group)
                 {
@@ -1172,19 +1236,14 @@ public partial class MainWindow : Window
                 var runCount = viewSessions.Count(s => Terminal.IsWorking(s.File))
                                + wsPendings.Count(p => Terminal.IsWorking(p.Key));
                 var openCount = viewSessions.Count(s => Terminal.IsOpen(s.File) || Terminal.IsStarting(s.File) || Terminal.HasExternalLive(s.File)) + wsPendings.Count;
-                var wsRow = new WorkspaceRowVm
-                {
-                    Cwd = workspace.Cwd,
-                    Name = workspace.Name,
-                    ChevronGeometry = expanded ? ChevronExpanded : ChevronCollapsed,
-                    Counts = new CountsVm
-                    {
-                        Run = runCount.ToString(CultureInfo.InvariantCulture),
-                        Open = openCount.ToString(CultureInfo.InvariantCulture),
-                    },
-                    Active = string.Equals(workspace.Cwd, _activeCwd, StringComparison.OrdinalIgnoreCase) && (!expanded || !hasActiveChild),
-                    Expanded = expanded,
-                };
+                var wsRow = GetOrUpdateWorkspaceRow(
+                    workspace.Cwd,
+                    workspace.Name,
+                    expanded ? ChevronExpanded : ChevronCollapsed,
+                    runCount,
+                    openCount,
+                    active: string.Equals(workspace.Cwd, _activeCwd, StringComparison.OrdinalIgnoreCase) && (!expanded || !hasActiveChild),
+                    expanded: expanded);
                 firstWorkspaceRow ??= wsRow;
                 workspaceCount += 1;
                 rows.Add(wsRow);
@@ -1237,22 +1296,77 @@ public partial class MainWindow : Window
         }
 
         var rowCount = rows.Count;
-        var layoutWatch = Stopwatch.StartNew();
-        var scroll = WorkspaceList.Template?.FindName("PART_ScrollViewer", WorkspaceList) as ScrollViewer;
-        var savedOffset = scroll?.VerticalOffset ?? 0;
-        WorkspaceList.ItemsSource = rows;
-        if (savedOffset > 0 && scroll is not null) scroll.ScrollToVerticalOffset(savedOffset);
+        var nextRowKeys = new List<string>(rowCount);
+        foreach (var row in rows)
+        {
+            nextRowKeys.Add(row switch
+            {
+                WorkspaceRowVm w => "w:" + w.Cwd,
+                SessionVm s => "s:" + s.Key,
+                LoadMoreRowVm m => $"m:{m.IsArchived}:{m.IsMoreWorkspaces}:{m.IsMoreSearch}:{m.WorkspaceCwd}:{m.Label}",
+                _ => "",
+            });
+        }
+
+        // 若行结构和顺序未变（例如仅切换选中项、更新状态点/计数），直接靠 INotifyPropertyChanged 就地更新，避免重设 ItemsSource 引发全量容器重建与软件重绘卡顿。
+        var structureSame = WorkspaceList.ItemsSource is not null
+            && nextRowKeys.Count == _lastRenderedRowKeys.Count;
+        if (structureSame)
+        {
+            for (var i = 0; i < nextRowKeys.Count; i++)
+            {
+                if (!string.Equals(nextRowKeys[i], _lastRenderedRowKeys[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    structureSame = false;
+                    break;
+                }
+            }
+        }
+
         if (mutatedSignatureState)
             _signature = Signature();
 
-        var measureVersion = ++_renderMeasureVersion;
-        Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, new Action(() =>
+        if (!structureSame)
         {
-            if (measureVersion != _renderMeasureVersion) return;
-            layoutWatch.Stop();
-            if (layoutWatch.ElapsedMilliseconds >= 1000)
-                TerminalWindow.Log($"警告：侧栏布局耗时 {layoutWatch.ElapsedMilliseconds} ms（rows={rowCount}, workspaces={workspaceCount}）");
-        }));
+            var layoutWatch = Stopwatch.StartNew();
+            var scroll = WorkspaceList.Template?.FindName("PART_ScrollViewer", WorkspaceList) as ScrollViewer;
+            var savedOffset = scroll?.VerticalOffset ?? 0;
+            WorkspaceList.ItemsSource = rows;
+            _lastRenderedRowKeys = nextRowKeys;
+            if (savedOffset > 0 && scroll is not null) scroll.ScrollToVerticalOffset(savedOffset);
+
+            var measureVersion = ++_renderMeasureVersion;
+            Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, new Action(() =>
+            {
+                if (measureVersion != _renderMeasureVersion) return;
+                layoutWatch.Stop();
+                if (layoutWatch.ElapsedMilliseconds >= 1000)
+                    TerminalWindow.Log($"警告：侧栏布局耗时 {layoutWatch.ElapsedMilliseconds} ms（rows={rowCount}, workspaces={workspaceCount}）");
+            }));
+        }
+    }
+
+    private WorkspaceRowVm GetOrUpdateWorkspaceRow(string cwd, string name, string chevron, int runCount, int openCount, bool active, bool expanded)
+    {
+        if (!_wsRowVms.TryGetValue(cwd, out var vm))
+        {
+            vm = new WorkspaceRowVm
+            {
+                Cwd = cwd,
+                Name = name,
+                ChevronGeometry = chevron,
+            };
+            _wsRowVms[cwd] = vm;
+        }
+        vm.ChevronGeometry = chevron;
+        vm.Counts = new CountsVm
+        {
+            Run = runCount.ToString(CultureInfo.InvariantCulture),
+            Open = openCount.ToString(CultureInfo.InvariantCulture),
+        };
+        vm.Active = active;
+        vm.Expanded = expanded;
+        return vm;
     }
 
     private int SessionRank(SessionItem session)
@@ -1692,6 +1806,8 @@ public partial class MainWindow : Window
     private void Refresh()
     {
         _vms.Clear();
+        _wsRowVms.Clear();
+        _lastRenderedRowKeys.Clear();
         Sessions.ClearCache();
         _signature = "";
         RefreshUi(force: true, scheduleDiskReload: true);
@@ -2413,6 +2529,7 @@ public partial class MainWindow : Window
         _watchDebounce.Stop();
         _refresh.Stop();
         _clock.Stop();
+        Sessions.FlushAll();
         if (Terminal.CloseAllOnExit) Terminal.Shutdown(clearDetached: true);
         else Terminal.DetachAll(_activeKey);
         base.OnClosed(e);

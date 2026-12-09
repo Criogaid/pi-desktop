@@ -55,6 +55,8 @@ public static class Sessions
 
     private static readonly Dictionary<string, string> Names = LoadNames();
     private static readonly Dictionary<string, DateTime> Archived = LoadArchived();
+    private static readonly TimeSpan IndexFlushInterval = TimeSpan.FromSeconds(15);
+    private static DateTime _lastIndexFlushUtc = DateTime.MinValue;
     private static bool _namesDirty;
     private static bool _archivedDirty;
     private static bool _indexDirty;
@@ -129,7 +131,7 @@ public static class Sessions
         PruneDeletedEntries(seenFiles, scannedDirs);
         FlushNames();
         FlushArchived();
-        FlushIndex();
+        FlushIndex(force: false);
 
         var list = byDir.Values.ToList();
         foreach (var workspace in list)
@@ -292,7 +294,7 @@ public static class Sessions
             }
             FlushArchived();
             FlushNames();
-            FlushIndex();
+            FlushIndex(force: true);
             return (removed, deleted, skipped, failed);
         }
     }
@@ -310,7 +312,7 @@ public static class Sessions
                     if (Archived.Remove(file)) _archivedDirty = true;
                 }
                 FlushArchived();
-                FlushIndex();
+                FlushIndex(force: true);
                 return false;
             }
             if ((expectedLength is { } len && fi.Length != len)
@@ -330,7 +332,7 @@ public static class Sessions
                 _namesDirty = true;
                 FlushNames();
             }
-            FlushIndex();
+            FlushIndex(force: true);
             return true;
         }
     }
@@ -854,9 +856,21 @@ public static class Sessions
         return map;
     }
 
-    private static void FlushIndex()
+    public static void FlushAll()
+    {
+        lock (Sync)
+        {
+            FlushNames();
+            FlushArchived();
+            FlushIndex(force: true);
+        }
+    }
+
+    private static void FlushIndex(bool force = false)
     {
         if (!_indexDirty) return;
+        var now = DateTime.UtcNow;
+        if (!force && now - _lastIndexFlushUtc < IndexFlushInterval) return;
         try
         {
             var dir = Path.GetDirectoryName(IndexPath)!;
@@ -870,6 +884,7 @@ public static class Sessions
             File.WriteAllText(temp, JsonSerializer.Serialize(payload));
             File.Move(temp, IndexPath, overwrite: true);
             _indexDirty = false;
+            _lastIndexFlushUtc = now;
         }
         catch (Exception)
         {
