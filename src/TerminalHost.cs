@@ -153,164 +153,165 @@ internal sealed record DetachedState(DetachedTerminal[] Terminals, string? Activ
 
 internal static class Shell
 {
-    private static string? _cachedNode;
-    public static IReadOnlyList<string> Interactive { get; } =
-        [Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoLogo"];
+    public static string WindowsPowerShell { get; } =
+        Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+
+    /// 用户的 PowerShell：PATH 上有 PowerShell 7（pwsh）就用它，否则用系统自带的 Windows PowerShell。
+    /// 「终端」用它并加载用户 profile；Pi 会话也用它，但不加载 profile（见 ResolvePiLaunch）。
+    /// 找到一次后缓存；只有缓存的文件不在了（例如卸载了 PowerShell 7）才重新查找。
+    public static string PowerShell =>
+        _powerShell is { } cached && File.Exists(cached) ? cached : _powerShell = FindOnPath("pwsh.exe") ?? WindowsPowerShell;
+
+    private static string? _powerShell;
+
+    public static IReadOnlyList<string> Interactive => [PowerShell, "-NoLogo"];
+
     public static string AgentDir { get; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".pi", "agent");
-    public static string Launcher { get; } = Path.Combine(AgentDir, "bin", "pi-launcher.js");
 
-    private static IEnumerable<string> CandidateBinDirs()
+    /// 启动 Pi 会话的命令。ManagedInstallRoot 不为空时需要设置 PI_MANAGED_INSTALL_ROOT（官方 launcher 原本会设置它）。
+    public sealed record PiLaunch(IReadOnlyList<string> Command, string? ManagedInstallRoot);
+
+    /// 查找 pi 的顺序：环境变量 PI_DESK_PI_BIN → 用户 PATH → 系统 PATH → mise。
+    /// PI_DESK_PI_BIN 可指定 pi 的完整路径（.ps1 / .exe / .cmd / .bat，或用 node 运行的 .js），自动查找不合适时使用。
+    /// 官方安装器、npm / pnpm / bun 全局安装、nvm / volta / scoop 都把 pi 放在注册表 PATH 上；找到后用完整路径启动，
+    /// 会话自身的 PATH 不变。找到的是官方安装器的 pi 时直接运行它管理的 CLI（见 ManagedCli）。
+    /// mise 只在执行过 `mise activate` 的 shell 里把工具加进 PATH，前两处都没有时，
+    /// 先执行 `mise env` 得到它在当前目录下的环境再运行 pi。PowerShell 不加载 profile。
+    public static PiLaunch ResolvePiLaunch(IReadOnlyList<string> piArgs)
     {
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var pathSources = new[]
+        var args = string.Join(' ', piArgs.Select(Quote));
+        if (PiOverride() is { } custom)
         {
-            Environment.GetEnvironmentVariable("PATH"),
-            Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.User),
-            Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.Machine),
-        };
-        foreach (var raw in pathSources)
+            if (Path.GetExtension(custom).ToLowerInvariant() is ".js" or ".mjs" or ".cjs")
+                return new([ResolveNode() ?? throw new FileNotFoundException("PI_DESK_PI_BIN 指向 JS 文件，但 PATH 上找不到 node.exe。", custom), custom, .. piArgs], null);
+            if (ManagedCli(custom) is { } managedCustom && ManagedNode(custom) is { } customNode)
+                return new([customNode, managedCustom.Cli, .. piArgs], managedCustom.InstallRoot);
+            return new(PowerShellCommand($"& {Quote(custom)} {args}"), null);
+        }
+        if (Pi is { } pi)
         {
-            if (string.IsNullOrEmpty(raw)) continue;
-            foreach (var entry in raw.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            if (ManagedCli(pi) is { } managed && ManagedNode(pi) is { } node)
+                return new([node, managed.Cli, .. piArgs], managed.InstallRoot);
+            return new(PowerShellCommand($"& {Quote(pi)} {args}"), null);
+        }
+        if (Mise is { } mise)
+        {
+            return new(PowerShellCommand(
+                $"& {Quote(mise)} env -s pwsh | Out-String | Invoke-Expression; " +
+                $"if (Get-Command pi -ErrorAction SilentlyContinue) {{ pi {args} }} else {{ " +
+                "Write-Host 'PATH 和 mise 里都找不到 pi 命令。请先安装 Pi（https://pi.dev）。' -ForegroundColor Red; " +
+                "Write-Host '按任意键关闭…'; [void][Console]::ReadKey($true) }"), null);
+        }
+        throw new FileNotFoundException("找不到 pi 命令。请先安装 Pi（https://pi.dev），并确认新开的 PowerShell 能直接运行 pi。", "pi");
+
+        static string Quote(string value) => "'" + value.Replace("'", "''") + "'";
+        static IReadOnlyList<string> PowerShellCommand(string script) => [PowerShell, "-NoLogo", "-NoProfile", "-Command", script];
+    }
+
+    /// 官方安装器（https://pi.dev/install.ps1）把 pi 和 pi-launcher.js 放在 <agentDir>\bin；launcher 读取
+    /// <agentDir>\install\current-version，再 spawnSync 一个 node 运行该版本的 CLI。这里按同样的规则直接找到 CLI，
+    /// 每次开会话少启动一个 node。布局对不上时返回 null，按普通方式启动 pi。
+    /// 与官方 pi 用同一个 node：安装时用了安装器自带的 standalone node，安装器会把它写进同目录的 pi.ps1，
+    /// 该文件存在时优先用它；否则用 PATH 上的 node。
+    private static string? ManagedNode(string piPath)
+    {
+        var standalone = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "pi-node", "current", "node.exe");
+        try
+        {
+            var shim = Path.Combine(Path.GetDirectoryName(piPath)!, "pi.ps1");
+            if (File.Exists(standalone) && File.Exists(shim))
             {
-                var dir = entry.Trim().Trim('"');
-                if (Path.IsPathFullyQualified(dir) && seen.Add(dir)) yield return dir;
+                var shimText = File.ReadAllText(shim);
+                if (shimText.Contains("pi-node/current/node.exe", StringComparison.OrdinalIgnoreCase)
+                    || shimText.Contains(@"pi-node\current\node.exe", StringComparison.OrdinalIgnoreCase))
+                    return standalone;
             }
         }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+        }
+        return ResolveNode();
+    }
 
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        var localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-        var programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-        var extras = new[]
+    private static (string Cli, string InstallRoot)? ManagedCli(string piPath)
+    {
+        var binDir = Path.GetDirectoryName(piPath);
+        var agentDir = binDir is null ? null : Path.GetDirectoryName(binDir);
+        if (agentDir is null || !File.Exists(Path.Combine(binDir!, "pi-launcher.js"))) return null;
+        var installRoot = Path.Combine(agentDir, "install");
+        try
         {
-            Path.Combine(localApp, "mise", "shims"),
-            Path.Combine(home, ".local", "share", "mise", "shims"),
-            Path.Combine(appData, "npm"),
-            Path.Combine(localApp, "Volta", "bin"),
-            Path.Combine(home, "scoop", "shims"),
-            Path.Combine(localApp, "pnpm"),
-            Path.Combine(home, ".bun", "bin"),
-            Path.Combine(localApp, "mise", "bin"),
-            Path.Combine(home, ".local", "bin"),
-            Path.Combine(programFiles, "nodejs"),
-        };
-        foreach (var dir in extras)
+            // 与官方 launcher 的校验一致：版本号只允许 [0-9A-Za-z._+-]，CLI 必须位于包目录内。
+            var version = File.ReadAllText(Path.Combine(installRoot, "current-version")).Trim();
+            if (version is "" or "." or ".." || !version.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '+' or '-'))
+                return null;
+            var packageDir = Path.GetFullPath(Path.Combine(installRoot, "releases", version, "node_modules", "@earendil-works", "pi-coding-agent"));
+            using var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(packageDir, "package.json")));
+            if (!doc.RootElement.TryGetProperty("bin", out var bin)) return null;
+            var relative = bin.ValueKind switch
+            {
+                JsonValueKind.String => bin.GetString(),
+                JsonValueKind.Object when bin.TryGetProperty("pi", out var piBin) && piBin.ValueKind == JsonValueKind.String => piBin.GetString(),
+                _ => null,
+            };
+            if (string.IsNullOrWhiteSpace(relative)) return null;
+            var cli = Path.GetFullPath(Path.Combine(packageDir, relative));
+            var packagePrefix = Path.TrimEndingDirectorySeparator(packageDir) + Path.DirectorySeparatorChar;
+            return cli.StartsWith(packagePrefix, StringComparison.OrdinalIgnoreCase) && File.Exists(cli) ? (cli, installRoot) : null;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
         {
-            if (!string.IsNullOrEmpty(dir) && seen.Add(dir)) yield return dir;
+            return null;
         }
     }
 
-    private static string? FindExecutableInPaths(params string[] fileNames)
+    /// 依次读进程、用户、系统环境变量里的 PI_DESK_PI_BIN；PiDesk 打开后才设置的也能读到。设置了但文件不存在时报错。
+    private static string? PiOverride()
     {
-        foreach (var dir in CandidateBinDirs())
+        var value = Environment.GetEnvironmentVariable("PI_DESK_PI_BIN")
+                    ?? Environment.GetEnvironmentVariable("PI_DESK_PI_BIN", EnvironmentVariableTarget.User)
+                    ?? Environment.GetEnvironmentVariable("PI_DESK_PI_BIN", EnvironmentVariableTarget.Machine);
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        var path = Path.GetFullPath(Environment.ExpandEnvironmentVariables(value.Trim().Trim('"')));
+        return File.Exists(path) ? path : throw new FileNotFoundException($"环境变量 PI_DESK_PI_BIN 指向的文件不存在：{path}", path);
+    }
+
+    /// 同一目录下按 PowerShell 的解析优先级：先 .ps1，再按 PATHEXT 的 .exe、.cmd。
+    private static string? Pi =>
+        _pi is { } cached && File.Exists(cached) ? cached : _pi = FindOnPath("pi.ps1", "pi.exe", "pi.cmd");
+
+    private static string? Mise =>
+        _mise is { } cached && File.Exists(cached) ? cached : _mise = FindOnPath("mise.exe");
+
+    private static string? _pi;
+    private static string? _mise;
+
+    public static string? ResolveNode() => FindOnPath("node.exe");
+
+    /// 先查用户 PATH，再查系统 PATH，都直接读注册表，PiDesk 打开后才安装的工具也能找到。
+    /// 同一目录下按 fileNames 的顺序取第一个存在的文件。
+    public static string? FindOnPath(params string[] fileNames)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var target in new[] { EnvironmentVariableTarget.User, EnvironmentVariableTarget.Machine })
         {
-            foreach (var name in fileNames)
+            var raw = Environment.GetEnvironmentVariable("Path", target);
+            if (string.IsNullOrEmpty(raw)) continue;
+            foreach (var entry in raw.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
             {
-                var candidate = Path.Combine(dir, name);
-                if (File.Exists(candidate)) return candidate;
+                // 注册表里的 PATH 可能保留 %LOCALAPPDATA% 这类未展开的变量；跳过相对路径防止当前目录劫持。
+                var dir = Environment.ExpandEnvironmentVariables(entry.Trim().Trim('"'));
+                if (!Path.IsPathFullyQualified(dir) || !seen.Add(dir)) continue;
+                foreach (var name in fileNames)
+                {
+                    var candidate = Path.Combine(dir, name);
+                    if (File.Exists(candidate)) return candidate;
+                }
             }
         }
         return null;
     }
-
-    /// 统一解析 Pi 启动命令（多级回退，兼容托管版、标准 npm -g、mise/volta/scoop/pnpm/bun 以及自定义环境变量 PI_DESK_PI_BIN）。
-    public static (string Executable, string[] PrefixArgs, string? ManagedInstallRoot) ResolvePiCommand()
-    {
-        var customBin = Environment.GetEnvironmentVariable("PI_DESK_PI_BIN")?.Trim().Trim('"');
-        if (!string.IsNullOrEmpty(customBin))
-        {
-            var fullPath = Path.GetFullPath(customBin);
-            if (!File.Exists(fullPath)) throw new FileNotFoundException("PI_DESK_PI_BIN 指定的文件不存在。", fullPath);
-            return BuildCommandForFile(fullPath, managedInstallRoot: null);
-        }
-
-        var nodePath = ResolveNode();
-        if (nodePath is not null)
-        {
-            // 1. 优先直连托管版 Pi 的 bundle CLI（省去 pi-launcher.js 二次 node 启动 ~115ms）
-            var (managedCli, installRoot) = TryResolveManagedCli();
-            if (managedCli is not null)
-                return (nodePath, [managedCli], installRoot);
-
-            // 2. 托管版 pi-launcher.js
-            if (File.Exists(Launcher) && File.Exists(Path.Combine(AgentDir, "install", "current-version")))
-                return (nodePath, [Launcher], null);
-        }
-
-        // 3. 通用 PATH / mise / volta / npm / scoop / pnpm shims 中的 pi 命令
-        var piBin = FindExecutableInPaths("pi.exe", "pi.cmd", "pi.bat");
-        if (piBin is not null)
-            return BuildCommandForFile(piBin, managedInstallRoot: null);
-
-        // 4. 若用户用 mise 安装但未将 shims 加入 PATH，通过 mise exec 激活环境调用 pi
-        var miseExe = FindExecutableInPaths("mise.exe");
-        if (miseExe is not null)
-            return (miseExe, ["exec", "--", "pi"], null);
-
-        throw new FileNotFoundException(
-            "找不到可执行的 pi 命令。请确认已安装 Pi 且 `pi` 位于 PATH 或 mise/npm shims 目录中（也可设置环境变量 PI_DESK_PI_BIN 指定路径）。",
-            Launcher);
-    }
-
-    private static (string Executable, string[] PrefixArgs, string? ManagedInstallRoot) BuildCommandForFile(string filePath, string? managedInstallRoot)
-    {
-        var ext = Path.GetExtension(filePath);
-        if (ext.Equals(".js", StringComparison.OrdinalIgnoreCase) || ext.Equals(".mjs", StringComparison.OrdinalIgnoreCase) || ext.Equals(".cjs", StringComparison.OrdinalIgnoreCase))
-        {
-            var node = ResolveNode() ?? throw new FileNotFoundException("找不到 node.exe，无法运行 JS 入口。", filePath);
-            return (node, [filePath], managedInstallRoot);
-        }
-        return (filePath, Array.Empty<string>(), managedInstallRoot);
-    }
-
-    private static (string? CliPath, string? ManagedInstallRoot) TryResolveManagedCli()
-    {
-        try
-        {
-            var installRoot = Path.Combine(AgentDir, "install");
-            var currentFile = Path.Combine(installRoot, "current-version");
-            if (File.Exists(currentFile))
-            {
-                var version = File.ReadAllText(currentFile).Trim();
-                if (version.Length > 0 && version != "." && version != ".."
-                    && version.All(c => char.IsLetterOrDigit(c) || c is '.' or '_' or '+' or '-'))
-                {
-                    var pkgDir = Path.Combine(installRoot, "releases", version, "node_modules", "@earendil-works", "pi-coding-agent");
-                    var pkgJson = Path.Combine(pkgDir, "package.json");
-                    if (File.Exists(pkgJson))
-                    {
-                        using var doc = JsonDocument.Parse(File.ReadAllText(pkgJson));
-                        if (doc.RootElement.ValueKind == JsonValueKind.Object
-                            && doc.RootElement.TryGetProperty("bin", out var bin))
-                        {
-                            string? relBin = bin.ValueKind == JsonValueKind.String
-                                ? bin.GetString()
-                                : bin.ValueKind == JsonValueKind.Object && bin.TryGetProperty("pi", out var piBin) && piBin.ValueKind == JsonValueKind.String
-                                    ? piBin.GetString()
-                                    : null;
-                            if (!string.IsNullOrWhiteSpace(relBin))
-                            {
-                                var fullPkg = Path.GetFullPath(pkgDir);
-                                var fullPkgPrefix = fullPkg.EndsWith(Path.DirectorySeparatorChar) ? fullPkg : fullPkg + Path.DirectorySeparatorChar;
-                                var cliPath = Path.GetFullPath(Path.Combine(fullPkg, relBin));
-                                if (cliPath.StartsWith(fullPkgPrefix, StringComparison.OrdinalIgnoreCase) && File.Exists(cliPath))
-                                    return (cliPath, installRoot);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        catch
-        {
-        }
-        return (null, null);
-    }
-
-    public static string? ResolveNode() => _cachedNode is not null && File.Exists(_cachedNode)
-        ? _cachedNode : _cachedNode = FindExecutableInPaths("node.exe");
 }
 
 internal sealed class TerminalWindow
@@ -402,7 +403,7 @@ internal sealed class TerminalWindow
             start.Environment.Remove("PI_OFFLINE");
             args.AddRange(new[]
             {
-                Shell.Interactive[0], "-NoLogo", "-ExecutionPolicy", "Bypass",
+                Shell.WindowsPowerShell, "-NoLogo", "-ExecutionPolicy", "Bypass",
                 "-File", bootstrap,
                 "-AgentDir", Shell.AgentDir,
                 "-UpdateWrapper", wrapper,
@@ -417,7 +418,7 @@ internal sealed class TerminalWindow
             var escapedCmd = checkCmd.Replace("'", "''");
             var escapedStatus = statusFile.Replace("'", "''");
             var script = $"& '{escapedCmd}'; $d = Split-Path -Parent '{escapedStatus}'; if ($d) {{ New-Item -ItemType Directory -Path $d -Force | Out-Null }}; [IO.File]::WriteAllText('{escapedStatus}', '{{\"workingSince\":null}}'); Write-Host ''; Write-Host '环境自检已结束。可继续使用 PowerShell，或从左侧关闭终端。'";
-            args.AddRange(new[] { Shell.Interactive[0], "-NoLogo", "-NoExit", "-Command", script });
+            args.AddRange([.. Shell.Interactive, "-NoExit", "-Command", script]);
         }
         else
         {
@@ -426,22 +427,11 @@ internal sealed class TerminalWindow
             start.Environment["PI_DESK"] = "1";
             start.Environment["PI_OFFLINE"] = "1";
             start.Environment["PI_DESK_WINDOW_TOKEN"] = Tag;
-            var (piExe, prefixArgs, managedInstallRoot) = Shell.ResolvePiCommand();
-            if (!string.IsNullOrEmpty(managedInstallRoot))
-                start.Environment["PI_MANAGED_INSTALL_ROOT"] = managedInstallRoot;
-            var command = new List<string> { piExe };
-            command.AddRange(prefixArgs);
-            command.AddRange(new[] { "--extension", extension });
-            if (SessionFile is not null) command.AddRange(new[] { "--session", SessionFile });
-            if (Path.GetExtension(piExe).ToLowerInvariant() is ".cmd" or ".bat")
-            {
-                // WT 只转发变量名；cmd 在禁用延迟扩展的环境中一次展开带引号的路径。
-                if (command.Any(arg => arg.IndexOfAny(['"', '\r', '\n']) >= 0))
-                    throw new IOException("批处理启动参数包含非法路径字符。");
-                start.Environment["PI_DESK_BATCH_COMMAND"] = string.Join(" ", command.Select(arg => $"\"{arg}\""));
-                args.AddRange([Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d", "/v:off", "/c", "%PI_DESK_BATCH_COMMAND%"]);
-            }
-            else args.AddRange(command);
+            var piArgs = new List<string> { "--extension", extension };
+            if (SessionFile is not null) piArgs.AddRange(new[] { "--session", SessionFile });
+            var launch = Shell.ResolvePiLaunch(piArgs);
+            if (launch.ManagedInstallRoot is { } installRoot) start.Environment["PI_MANAGED_INSTALL_ROOT"] = installRoot;
+            args.AddRange(launch.Command);
         }
         foreach (var arg in args) start.ArgumentList.Add(arg.Replace(";", "\\;", StringComparison.Ordinal));
         _launcher = Process.Start(start) ?? throw new InvalidOperationException("Windows Terminal 未启动。");
