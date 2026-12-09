@@ -6,6 +6,8 @@ namespace PiDesk;
 /// 终端区贴着窗口外边时，嵌入的 WT 是跨进程子窗口，落在它上面的命中测试到不了 WindowChrome，这些边无法拖动改尺寸。
 /// 在这些边上叠放透明的分层子窗口：命中测试转交主窗口判定，按下时让主窗口进入系统缩放循环。
 /// 不改用系统边框：保留非客户区会让客户区相对窗口偏移，DWM 缩放时合成跨进程的 WT 内容会左右跳动。
+/// 顶边还兼作挡板：WT 无论样式如何都把自身顶部一条报告为 HTTOP，嵌入后按住即可在容器里拖动改尺寸，
+/// 挡板在 WT 之上接住这一条，按下时只把焦点交还终端。
 internal sealed class ResizeGrips
 {
     private const string ClassName = "PiDeskResizeGrip";
@@ -13,6 +15,7 @@ internal sealed class ResizeGrips
     private const uint LwaAlpha = 0x2;
     private const int SwHide = 0;
     private const int WmPaint = 0x000F;
+    private const int WmLButtonDown = 0x0201;
     private const int WmEraseBkgnd = 0x0014;
     private const int WmSetCursor = 0x0020;
     private const int WmNcHitTest = 0x0084;
@@ -32,6 +35,7 @@ internal sealed class ResizeGrips
     private const int IdcSizeNesw = 32643;
     private const int IdcSizeWe = 32644;
     private const int IdcSizeNs = 32645;
+    private const int IdcArrow = 32512;
 
     private delegate IntPtr WndProcDelegate(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam);
 
@@ -85,15 +89,23 @@ internal sealed class ResizeGrips
     // 委托必须常驻，窗口过程指针才不会被回收。
     private static readonly WndProcDelegate Proc = WndProc;
     private static bool _registered;
+    private static readonly Dictionary<IntPtr, Action> ClientPressHandlers = new();
+
+    private readonly Action _clientPressed;
 
     // 依次为左、上、右、下。父窗口销毁时随之销毁，只需在 Reset 中丢弃句柄。
     private readonly IntPtr[] _grips = new IntPtr[4];
 
-    /// thickness 为各边抓手的物理像素宽度，为 0 的边隐藏。width/height 为父窗口客户区尺寸。
-    public void Update(IntPtr parent, int width, int height, Native.RECT thickness)
+    /// clientPressed：在抓手的非缩放区域（即顶边挡板）按下鼠标时调用。
+    public ResizeGrips(Action clientPressed) => _clientPressed = clientPressed;
+
+    /// thickness 为各边抓手的物理像素宽度，为 0 的边隐藏；topShield 为顶边挡板的最小高度。
+    /// width/height 为父窗口客户区尺寸。
+    public void Update(IntPtr parent, int width, int height, Native.RECT thickness, int topShield)
     {
+        var top = Math.Max(thickness.Top, topShield);
         Place(0, parent, thickness.Left, 0, 0, thickness.Left, height);
-        Place(1, parent, thickness.Top, 0, 0, width, thickness.Top);
+        Place(1, parent, top, 0, 0, width, top);
         Place(2, parent, thickness.Right, width - thickness.Right, 0, thickness.Right, height);
         Place(3, parent, thickness.Bottom, 0, height - thickness.Bottom, width, thickness.Bottom);
     }
@@ -107,7 +119,12 @@ internal sealed class ResizeGrips
                 Native.SetWindowPos(grip, IntPtr.Zero, 0, 0, 0, 0, flags);
     }
 
-    public void Reset() => Array.Clear(_grips);
+    public void Reset()
+    {
+        foreach (var grip in _grips)
+            if (grip != IntPtr.Zero) ClientPressHandlers.Remove(grip);
+        Array.Clear(_grips);
+    }
 
     private void Place(int index, IntPtr parent, int size, int x, int y, int width, int height)
     {
@@ -117,7 +134,11 @@ internal sealed class ResizeGrips
             if (grip != IntPtr.Zero) ShowWindow(grip, SwHide);
             return;
         }
-        if (grip == IntPtr.Zero) grip = _grips[index] = Create(parent);
+        if (grip == IntPtr.Zero)
+        {
+            grip = _grips[index] = Create(parent);
+            ClientPressHandlers[grip] = _clientPressed;
+        }
         Native.SetWindowPos(grip, IntPtr.Zero, x, y, width, height, Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
     }
 
@@ -131,6 +152,7 @@ internal sealed class ResizeGrips
                 Size = Marshal.SizeOf<WindowClass>(),
                 WndProc = Marshal.GetFunctionPointerForDelegate(Proc),
                 Instance = instance,
+                Cursor = LoadCursor(IntPtr.Zero, new IntPtr(IdcArrow)),
                 ClassName = ClassName,
             };
             if (RegisterClassEx(ref windowClass) == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -176,6 +198,10 @@ internal sealed class ResizeGrips
                 SendMessage(root, WmSysCommand, new IntPtr(ScSize | (wParam.ToInt32() - 9)), lParam);
                 return IntPtr.Zero;
             }
+            case WmLButtonDown:
+                // 挡板区域：不转交 WT，只让终端拿回焦点。
+                if (ClientPressHandlers.TryGetValue(hwnd, out var pressed)) pressed();
+                return IntPtr.Zero;
             case WmEraseBkgnd:
                 return new IntPtr(1);
             case WmPaint:

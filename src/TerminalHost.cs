@@ -129,6 +129,15 @@ internal static class Native
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool IsZoomed(IntPtr hwnd);
 
+    public const int SM_CYSIZEFRAME = 33;
+    public const int SM_CXPADDEDBORDER = 92;
+
+    [DllImport("user32.dll")]
+    public static extern uint GetDpiForWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    public static extern int GetSystemMetricsForDpi(int index, uint dpi);
+
     [DllImport("user32.dll")]
     public static extern bool AttachThreadInput(uint from, uint to, bool attach);
 
@@ -548,7 +557,7 @@ internal sealed class TerminalHost : HwndHost
     private long _lastTerminalResizeMs;
     // 用户拖动窗口边框期间（系统缩放循环内）不同步 WT 尺寸，松手后一次到位，见 SetInteractiveResize。
     private bool _interactiveResize;
-    private readonly ResizeGrips _resizeGrips = new();
+    private readonly ResizeGrips _resizeGrips;
     private int _alignmentTicks;
     private TerminalWindow? _active;
     private bool _hostMinimized;
@@ -563,6 +572,7 @@ internal sealed class TerminalHost : HwndHost
 
     public TerminalHost()
     {
+        _resizeGrips = new ResizeGrips(() => FocusActive());
         Focusable = true;
         Visibility = Visibility.Hidden;
         _attachTimer.Tick += (_, _) => AttachWindows();
@@ -767,7 +777,7 @@ internal sealed class TerminalHost : HwndHost
         var height = area.Bottom - area.Top;
         if (width <= 0 || height <= 0) return;
 
-        _resizeGrips.Update(_surface, width, height, ResizeGripThickness(area));
+        _resizeGrips.Update(_surface, width, height, ResizeGripThickness(area), WtTopResizeBand());
         const uint flags = Native.SWP_NOZORDER | Native.SWP_NOACTIVATE;
         if (!Native.GetWindowRect(container, out var containerRect) || !SameBounds(containerRect, area))
             Native.SetWindowPos(container, IntPtr.Zero, 0, 0, width, height, flags);
@@ -813,6 +823,15 @@ internal sealed class TerminalHost : HwndHost
             Right = Grip(border.Right, dpi.DpiScaleX, outer.Right - area.Right),
             Bottom = Grip(border.Bottom, dpi.DpiScaleY, outer.Bottom - area.Bottom),
         };
+    }
+
+    /// WT 把自身顶部这么高的一条报告为 HTTOP（与其 NonClientIslandWindow 的缩放把手高度相同），
+    /// 嵌入后也不例外，需要用顶边挡板盖住。
+    private int WtTopResizeBand()
+    {
+        var dpi = Native.GetDpiForWindow(_surface);
+        if (dpi == 0) return 0;
+        return Native.GetSystemMetricsForDpi(Native.SM_CYSIZEFRAME, dpi) + Native.GetSystemMetricsForDpi(Native.SM_CXPADDEDBORDER, dpi);
     }
 
     /// 由主窗口在 WM_ENTERSIZEMOVE / WM_EXITSIZEMOVE 时调用。结束时立即把 WT 对齐到最终尺寸。
