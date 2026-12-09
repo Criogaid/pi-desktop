@@ -797,7 +797,7 @@ export function resolveSession(target, { includeClosed = false } = {}) {
 export async function sendHostCommand(payload, timeoutMs = 10000) {
   const host = getHostStatus();
   if (!host.alive) {
-    throw new Error("PiDesk host is not running. Launch D:\\project\\pi\\pi-desktop\\out\\PiDesk.exe first.");
+    throw new Error(`PiDesk host is not running. Launch ${join(selfDir, "PiDesk.exe")} first.`);
   }
 
   const msgId = `${Date.now()}-${randomUUID().slice(0, 8)}`;

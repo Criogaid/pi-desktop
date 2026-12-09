@@ -1,15 +1,15 @@
 ﻿param([int]$CallerPid = 0)
 
 $ErrorActionPreference = "Stop"
-$desktop = $PSScriptRoot
+$desktop = Split-Path -Parent $PSScriptRoot
 $project = Join-Path $desktop "PiDesk.csproj"
 $output = Join-Path $desktop "out"
 $exe = Join-Path $output "PiDesk.exe"
-$stagingRoot = Join-Path $desktop ".codex\tmp"
+$handoff = Join-Path $env:LOCALAPPDATA "PiDesk\rebuild"
+$stagingRoot = Join-Path $desktop "obj\rebuild\staging"
 $transaction = [Guid]::NewGuid().ToString("N")
 $staged = Join-Path $stagingRoot "publish-$transaction"
-$backup = Join-Path $desktop ".codex\trash\PiDesk-$transaction"
-$handoff = Join-Path $env:LOCALAPPDATA "PiDesk\rebuild"
+$backup = Join-Path $desktop "obj\rebuild\backup-$transaction"
 $log = Join-Path $handoff "build.log"
 $mutex = [Threading.Mutex]::new($false, "Local\PiDesk.Rebuild")
 $locked = $false
@@ -104,6 +104,9 @@ try {
     [IO.Directory]::Move($staged, $output)
     $newMoved = $true
     Open-PublishedPanel $exe
+    if ($previousMoved -and (Test-Path -LiteralPath $backup)) {
+        Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
+    }
 } catch {
     $exitCode = 1
     $failure = $_.Exception.Message

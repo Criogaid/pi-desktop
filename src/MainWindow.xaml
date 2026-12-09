@@ -4,7 +4,7 @@
         xmlns:local="clr-namespace:PiDesk"
         xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
         Title="Pi 面板" Height="940" Width="1500" MinWidth="330"
-        Icon="app.ico"
+        Icon="/resources/app.ico"
         Background="{StaticResource BgBase}"
         Foreground="{StaticResource Text}"
         FontFamily="Segoe UI Variable Text, Segoe UI, Microsoft YaHei" FontSize="16"

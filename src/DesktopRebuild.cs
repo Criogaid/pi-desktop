@@ -46,8 +46,10 @@ internal static class DesktopRebuild
     {
         for (var folder = new DirectoryInfo(AppContext.BaseDirectory); folder is not null; folder = folder.Parent)
         {
-            var script = Path.Combine(folder.FullName, "rebuild.ps1");
-            if (!File.Exists(script) || !File.Exists(Path.Combine(folder.FullName, "PiDesk.csproj"))) continue;
+            if (!File.Exists(Path.Combine(folder.FullName, "PiDesk.csproj"))) continue;
+            var script = Path.Combine(folder.FullName, "scripts", "rebuild.ps1");
+            if (!File.Exists(script)) script = Path.Combine(folder.FullName, "rebuild.ps1");
+            if (!File.Exists(script)) continue;
 
             var info = new ProcessStartInfo("powershell.exe")
             {

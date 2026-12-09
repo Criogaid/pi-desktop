@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "pidesk": {
+      "command": "node",
+      "args": [
+        "<PIDESK_DIR>\\out\\pidesk-mcp.mjs"
+      ]
+    }
+  }
+}
