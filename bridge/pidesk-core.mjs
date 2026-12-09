@@ -139,7 +139,7 @@ function readSessionMeta(sessionFile, namesMap) {
     const st = statSync(sessionFile);
     const size = st.size;
     updatedAt = st.mtime ? st.mtime.toISOString() : null;
-    const headBytes = Math.min(size, 128 * 1024);
+    const headBytes = Math.min(size, 32 * 1024);
     const headLines = readRange(sessionFile, 0, headBytes).split(/\r?\n/);
     for (const line of headLines) {
       if (!line.trim()) continue;
@@ -170,7 +170,7 @@ function readSessionMeta(sessionFile, namesMap) {
     }
 
     if (size > headBytes) {
-      const tailLen = Math.min(size, 256 * 1024);
+      const tailLen = Math.min(size, 64 * 1024);
       const tailLines = readRange(sessionFile, size - tailLen, tailLen).split(/\r?\n/).slice(1);
       for (let i = tailLines.length - 1; i >= 0; i--) {
         const line = tailLines[i].trim();

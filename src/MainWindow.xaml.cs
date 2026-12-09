@@ -204,7 +204,7 @@ public partial class MainWindow : Window
             MessageBox.Show(this, message + "\n\n建议先关掉其中一个终端再继续。", "会话重复",
                 MessageBoxButton.OK, MessageBoxImage.Warning);
         };
-        Reload(force: true);
+        // 启动时不阻塞 UI 线程扫盘：先完成首帧渲染，再在 ContentRendered 异步加载会话。
         _hostCommands = new HostCommandListener(Dispatcher, HandleHostCommand);
         _hostCommands.Start();
         _refresh.Tick += (_, _) => OnPollTick();
@@ -224,7 +224,11 @@ public partial class MainWindow : Window
             OnPollTick();
             Dispatcher.BeginInvoke(DispatcherPriority.Input, () => Terminal.FocusActive());
         };
-        ContentRendered += (_, _) => OpenFromCommandLine();
+        ContentRendered += (_, _) =>
+        {
+            OnPollTick();
+            OpenFromCommandLine();
+        };
     }
 
     private void OnWindowSourceInitialized(object? sender, EventArgs e)

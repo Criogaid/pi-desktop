@@ -38,6 +38,7 @@ internal static class Native
     public const uint SWP_FRAMECHANGED = 0x0020;
     public const uint SWP_SHOWWINDOW = 0x0040;
     public const uint SWP_HIDEWINDOW = 0x0080;
+    public const uint SWP_ASYNCWINDOWPOS = 0x4000;
     public const uint GA_ROOT = 2;
     public const uint GW_OWNER = 4;
     public const uint GW_CHILD = 5;
@@ -579,9 +580,9 @@ internal sealed class TerminalHost : HwndHost
         if (force || (Native.GetWindowRect(container, out var containerRect) && !SameBounds(containerRect, area)))
             Native.SetWindowPos(container, IntPtr.Zero, 0, 0, width, height, flags);
 
-        // WT 启动时可能自行改动位置。只在它的实际位置偏离画布或强制同步时调整。
+        // WT 启动时可能自行改动位置。跨进程用 SWP_ASYNCWINDOWPOS 避免在 RDP 下同步等待造成 UI 死锁。
         if (force || (Native.GetWindowRect(hwnd, out var actual) && !SameBounds(actual, area)))
-            Native.SetWindowPos(hwnd, IntPtr.Zero, 0, 0, width, height, flags);
+            Native.SetWindowPos(hwnd, IntPtr.Zero, 0, 0, width, height, flags | Native.SWP_ASYNCWINDOWPOS);
     }
 
     private static bool SameBounds(Native.RECT a, Native.RECT b) =>
@@ -646,7 +647,7 @@ internal sealed class TerminalHost : HwndHost
         Visibility = Visibility.Visible;
         ResizeActive(force: true);
         const uint flags = Native.SWP_NOSIZE | Native.SWP_NOMOVE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW;
-        Native.SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, flags);
+        Native.SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, flags | Native.SWP_ASYNCWINDOWPOS);
         Native.SetWindowPos(container, IntPtr.Zero, 0, 0, 0, 0, flags);
         _alignmentTicks = 0;
         _alignmentTimer.Start();
