@@ -127,28 +127,30 @@
             <TextBlock x:Name="WorkspaceCaption" Grid.Column="2" Text="{Binding Name}"
                        Foreground="{StaticResource Muted}" VerticalAlignment="Center"
                        Margin="0,0,8,0" TextTrimming="CharacterEllipsis" />
-            <Grid Grid.Column="3" VerticalAlignment="Center">
-              <!-- 只在有开着的终端时显示；有处理中的会话时前面加强调色圆点和处理中数量。含义写在行的悬停提示里。 -->
-              <StackPanel x:Name="WorkspaceCounts" Orientation="Horizontal" HorizontalAlignment="Right"
-                          VerticalAlignment="Center" Margin="0,0,9,0" IsHitTestVisible="False"
-                          TextElement.FontSize="12" Visibility="Collapsed">
-                <StackPanel x:Name="RunCounts" Orientation="Horizontal" Visibility="Collapsed">
-                  <Ellipse Width="6" Height="6" Fill="{StaticResource Accent}" VerticalAlignment="Center" Margin="0,0,4,0" />
-                  <TextBlock Text="{Binding Counts.Run}" Foreground="{StaticResource Accent}"
-                             Typography.NumeralAlignment="Tabular" />
-                  <TextBlock Text="/" Foreground="{StaticResource Faint}" Margin="3,0" />
-                </StackPanel>
-                <TextBlock Text="{Binding Counts.Open}" Foreground="{StaticResource Muted}"
+            <!-- 只在有开着的终端时显示；有处理中的会话时前面加强调色圆点和处理中数量。含义写在行的悬停提示里。 -->
+            <StackPanel x:Name="WorkspaceCounts" Grid.Column="3" Orientation="Horizontal" HorizontalAlignment="Right"
+                        VerticalAlignment="Center" Margin="0,0,9,0" IsHitTestVisible="False"
+                        TextElement.FontSize="12" Visibility="Collapsed">
+              <StackPanel x:Name="RunCounts" Orientation="Horizontal" Visibility="Collapsed">
+                <Ellipse Width="6" Height="6" Fill="{StaticResource Accent}" VerticalAlignment="Center" Margin="0,0,4,0" />
+                <TextBlock Text="{Binding Counts.Run}" Foreground="{StaticResource Accent}"
                            Typography.NumeralAlignment="Tabular" />
+                <TextBlock Text="/" Foreground="{StaticResource Faint}" Margin="3,0" />
               </StackPanel>
-              <StackPanel x:Name="WorkspaceActions" Orientation="Horizontal" HorizontalAlignment="Right"
-                          Opacity="0" IsHitTestVisible="False">
+              <TextBlock Text="{Binding Counts.Open}" Foreground="{StaticResource Muted}"
+                         Typography.NumeralAlignment="Tabular" />
+            </StackPanel>
+            <!-- 悬停按钮浮在名称末尾之上，不占列宽：常驻占位会让名称平白少一截。底色跟随行背景，盖住下面的文字。 -->
+            <Border x:Name="WorkspaceActions" Grid.Column="2" Grid.ColumnSpan="2" HorizontalAlignment="Right"
+                    VerticalAlignment="Center" Padding="4,0,0,0" Visibility="Collapsed"
+                    Background="{Binding Background, ElementName=WsRow}">
+              <StackPanel Orientation="Horizontal">
                 <Button Style="{StaticResource RowAction}" Content="{StaticResource ShellIcon}"
                         ToolTip="在此工作区打开普通终端" Click="OnWorkspaceShell" />
                 <Button Style="{StaticResource RowAction}" Content="{StaticResource PlusIcon}"
                         ToolTip="在此工作区新建会话" Click="OnWorkspaceNew" />
               </StackPanel>
-            </Grid>
+            </Border>
           </Grid>
         </Border>
       </Border>
@@ -163,12 +165,11 @@
           <Setter TargetName="WsRow" Property="Background" Value="{StaticResource Layer}" />
           <Setter TargetName="WorkspaceCaption" Property="Foreground" Value="{StaticResource Text}" />
           <Setter TargetName="WorkspaceCounts" Property="Opacity" Value="0" />
-          <Setter TargetName="WorkspaceActions" Property="Opacity" Value="1" />
-          <Setter TargetName="WorkspaceActions" Property="IsHitTestVisible" Value="True" />
+          <Setter TargetName="WorkspaceActions" Property="Visibility" Value="Visible" />
         </Trigger>
         <Trigger SourceName="WsRow" Property="IsKeyboardFocusWithin" Value="True">
           <Setter TargetName="WorkspaceCounts" Property="Opacity" Value="0" />
-          <Setter TargetName="WorkspaceActions" Property="Opacity" Value="1" />
+          <Setter TargetName="WorkspaceActions" Property="Visibility" Value="Visible" />
         </Trigger>
         <DataTrigger Binding="{Binding Active}" Value="True">
           <Setter TargetName="WsRow" Property="Background" Value="{StaticResource Sel}" />
