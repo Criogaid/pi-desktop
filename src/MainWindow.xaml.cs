@@ -24,7 +24,12 @@ public sealed class CountsVm
 
     public string Open { get; init; } = "0";
 
+    // 已打开但没在处理的终端数，即 Open - Run（启动中的也算在这里）。
+    public string Idle { get; init; } = "0";
+
     public bool HasRun => Run != "0";
+
+    public bool HasIdle => Idle != "0";
 
     public bool HasOpen => Open != "0";
 }
@@ -172,9 +177,9 @@ public sealed class WorkspaceRowVm : INotifyPropertyChanged
 
     public string ToolTip => !Counts.HasOpen
         ? Cwd
-        : Counts.HasRun
-            ? $"{Cwd}\n已打开 {Counts.Open} 个终端，其中 {Counts.Run} 个处理中"
-            : $"{Cwd}\n已打开 {Counts.Open} 个终端";
+        : $"{Cwd}\n已打开 {Counts.Open} 个终端：" + string.Join("，",
+            new[] { Counts.HasRun ? $"{Counts.Run} 个处理中" : null, Counts.HasIdle ? $"{Counts.Idle} 个空闲" : null }
+                .Where(part => part is not null));
 
     public bool Active
     {
@@ -1511,6 +1516,7 @@ public partial class MainWindow : Window
         {
             Run = runCount.ToString(CultureInfo.InvariantCulture),
             Open = openCount.ToString(CultureInfo.InvariantCulture),
+            Idle = Math.Max(0, openCount - runCount).ToString(CultureInfo.InvariantCulture),
         };
         vm.Active = active;
         vm.Expanded = expanded;
