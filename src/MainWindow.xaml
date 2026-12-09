@@ -96,7 +96,7 @@
     </ContextMenu>
 
     <DataTemplate DataType="{x:Type local:WorkspaceRowVm}">
-      <Border BorderThickness="0" AllowDrop="True"
+      <Border BorderThickness="0" AllowDrop="True" DataContextChanged="OnWorkspaceRowChanged"
               DragOver="OnWorkspaceDragOver" DragLeave="OnWorkspaceDragLeave" Drop="OnWorkspaceDrop">
         <Border x:Name="WsRow" Height="35" Margin="0,5,0,1" CornerRadius="6" Background="Transparent"
                 Cursor="Hand" ToolTip="{Binding Cwd}"

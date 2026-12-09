@@ -114,8 +114,10 @@ public partial class BatchSessionDialog : Window
         }
         _candidates = candidates;
         _totalBytes = totalBytes;
+        // 删除模式只统计磁盘上真实存在的文件，避免弹框说的数量和实际删掉的不一致。
+        var actionCount = deleteMode ? candidates.Count : _targets.Count;
 
-        if (_targets.Count == 0)
+        if (actionCount == 0)
         {
             PreviewText.Text = deleteMode
                 ? $"没有符合条件的会话可删除（{days.Value} 天前{(onlyArchived ? "、已归档" : "")}、未打开）。"
@@ -126,16 +128,18 @@ public partial class BatchSessionDialog : Window
         }
         else if (deleteMode)
         {
-            PreviewText.Text = $"将永久删除 {_targets.Count} 个会话文件（共约 {FormatSize(totalBytes)}），已自动跳过正在打开或后台运行中的会话。此操作不可撤销！";
+            var vanished = _targets.Count - actionCount;
+            var vanishedHint = vanished > 0 ? $"，另有 {vanished} 个文件已不存在、自动跳过" : "";
+            PreviewText.Text = $"将永久删除 {actionCount} 个会话文件（共约 {FormatSize(totalBytes)}），已自动跳过正在打开或后台运行中的会话{vanishedHint}。此操作不可撤销！";
             PreviewText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FCA5A5"));
-            ConfirmButton.Content = $"永久删除 ({_targets.Count})";
+            ConfirmButton.Content = $"永久删除 ({actionCount})";
             ConfirmButton.IsEnabled = true;
         }
         else
         {
-            PreviewText.Text = $"将归档 {_targets.Count} 个超过 {days.Value} 天未活跃的未打开会话（不删文件，随时可在「已归档」中查看或恢复）。";
+            PreviewText.Text = $"将归档 {actionCount} 个超过 {days.Value} 天未活跃的未打开会话（不删文件，随时可在「已归档」中查看或恢复）。";
             PreviewText.Foreground = (Brush)FindResource("Text");
-            ConfirmButton.Content = $"确认归档 ({_targets.Count})";
+            ConfirmButton.Content = $"确认归档 ({actionCount})";
             ConfirmButton.IsEnabled = true;
         }
 
@@ -163,12 +167,14 @@ public partial class BatchSessionDialog : Window
 
     private void OnConfirm(object sender, RoutedEventArgs e)
     {
-        if (_targets.Count == 0) return;
+        // 弹框期间文件可能已经被移走，按最终仍在磁盘上的项目数确认。
+        var count = IsPermanentDelete ? _candidates.Count : _targets.Count;
+        if (count == 0) return;
         if (IsPermanentDelete)
         {
             var check = MessageBox.Show(
                 this,
-                $"确定要永久删除这 {_targets.Count} 个会话文件（共约 {FormatSize(_totalBytes)}）吗？\n\n文件将被直接从磁盘移除，无法恢复。",
+                $"确定要永久删除这 {count} 个会话文件（共约 {FormatSize(_totalBytes)}）吗？\n\n文件将被直接从磁盘移除，无法恢复。",
                 "确认永久删除",
                 MessageBoxButton.OKCancel,
                 MessageBoxImage.Warning);

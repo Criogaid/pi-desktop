@@ -28,6 +28,9 @@ internal sealed class HostCommandRequest
     [JsonPropertyName("key")]
     public string? Key { get; init; }
 
+    [JsonPropertyName("expires")]
+    public long? Expires { get; init; }
+
     [JsonPropertyName("activate")]
     public bool? Activate { get; init; }
 }
@@ -105,6 +108,8 @@ internal sealed class HostCommandListener : IDisposable
     private readonly DispatcherTimer _pollTimer;
     private FileSystemWatcher? _watcher;
     private int _drainScheduled;
+    private int _drainPending;
+    private int _draining;
     private int _writeSeq;
     private bool _disposed;
 
@@ -129,13 +134,15 @@ internal sealed class HostCommandListener : IDisposable
         try
         {
             Directory.CreateDirectory(_receiptsDir);
-            _watcher = new FileSystemWatcher(_cmdDir, "*.json")
+            // 不过滤扩展名：桥接端先写 *.tmp 再原子改名提交，只看 *.json 会漏掉改名事件。
+            _watcher = new FileSystemWatcher(_cmdDir)
             {
                 IncludeSubdirectories = false,
                 NotifyFilter = NotifyFilters.FileName | NotifyFilters.CreationTime | NotifyFilters.LastWrite,
                 EnableRaisingEvents = true,
             };
             _watcher.Created += (_, _) => ScheduleDrain();
+            _watcher.Changed += (_, _) => ScheduleDrain();
             _watcher.Renamed += (_, _) => ScheduleDrain();
             _watcher.Error += (_, _) => _dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
             {
@@ -164,6 +171,30 @@ internal sealed class HostCommandListener : IDisposable
     }
 
     private void Drain()
+    {
+        if (_disposed) return;
+        // 处理器内回流（重入）时不重入枚举，改为标记待处理，由外层循环再跑一轮。
+        if (Interlocked.Exchange(ref _draining, 1) != 0)
+        {
+            Interlocked.Exchange(ref _drainPending, 1);
+            return;
+        }
+        try
+        {
+            do
+            {
+                Interlocked.Exchange(ref _drainPending, 0);
+                DrainOnce();
+            }
+            while (!_disposed && Interlocked.CompareExchange(ref _drainPending, 0, 0) != 0);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _draining, 0);
+        }
+    }
+
+    private void DrainOnce()
     {
         if (_disposed || !Directory.Exists(_cmdDir)) return;
         string[] files;
@@ -224,7 +255,9 @@ internal sealed class HostCommandListener : IDisposable
                 HostCommandResult result;
                 try
                 {
-                    result = _handler(request);
+                    result = request.Expires is { } deadline && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() > deadline
+                        ? new HostCommandResult { Ok = false, Action = request.Action, Error = "request_expired" }
+                        : _handler(request);
                 }
                 catch (Exception error)
                 {

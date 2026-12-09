@@ -10,6 +10,7 @@ import {
   readSync,
   renameSync,
   statSync,
+  unlinkSync,
   watch,
   writeFileSync,
 } from "node:fs";
@@ -59,6 +60,14 @@ function writeJsonAtomic(targetPath, payload) {
   const tmpFile = `${targetPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   writeFileSync(tmpFile, JSON.stringify(payload));
   renameSync(tmpFile, targetPath);
+}
+
+function removeFileQuietly(targetPath) {
+  try {
+    unlinkSync(targetPath);
+  } catch {
+    // 已被对端移走或删除时无需处理
+  }
 }
 
 function readSessionNames() {
@@ -225,11 +234,11 @@ function readSessionMeta(sessionFile, namesMap) {
   };
 }
 
-let legacyProcCache = { ts: 0, list: [] };
+let legacyProcCache = { ts: 0, list: [], ttlMs: 0 };
 
 function queryLegacyPiProcesses() {
   const now = Date.now();
-  if (now - legacyProcCache.ts < 5000) return legacyProcCache.list;
+  if (now - legacyProcCache.ts < legacyProcCache.ttlMs) return legacyProcCache.list;
   try {
     const psScript =
       "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | " +
@@ -243,9 +252,11 @@ function queryLegacyPiProcesses() {
     }).trim();
     const parsed = out ? JSON.parse(out) : [];
     const list = Array.isArray(parsed) ? parsed : [parsed];
-    legacyProcCache = { ts: now, list };
+    legacyProcCache = { ts: now, list, ttlMs: 5000 };
     return list;
   } catch {
+    // 失败也短暂缓存，避免每次调用都重启 PowerShell 却仍拿不到结果。
+    legacyProcCache = { ts: Date.now(), list: [], ttlMs: 5000 };
     return [];
   }
 }
@@ -749,28 +760,22 @@ export function listWorkspaces() {
     });
 }
 
+// 精确字段（tag / sessionId / shortId / 文件路径 / sessionId 后缀）全部验证完才考虑 tag 前缀，
+// 避免某个 tag 恰好以查询串开头时抢走本应命中的精确 id 或文件路径。
 function matchTargetInList(sessions, ql) {
-  const exactTag = sessions.filter((s) => (s.tag || "").toLowerCase() === ql);
-  if (exactTag.length === 1) return exactTag[0];
-
-  const prefixTag = sessions.filter((s) => s.tag && s.tag.toLowerCase().startsWith(ql));
-  if (prefixTag.length === 1) return prefixTag[0];
-
-  const exactSessionId = sessions.filter((s) => (s.sessionId || "").toLowerCase() === ql);
-  if (exactSessionId.length === 1) return exactSessionId[0];
-
-  const exactShortId = sessions.filter((s) => (s.shortId || "").toLowerCase() === ql);
-  if (exactShortId.length === 1) return exactShortId[0];
-
-  const exactFile = sessions.filter((s) => (s.sessionFile || "").toLowerCase() === ql);
-  if (exactFile.length === 1) return exactFile[0];
-
-  const suffixId =
-    ql.length >= 6
-      ? sessions.filter((s) => s.sessionId && s.sessionId.toLowerCase().endsWith(ql))
-      : [];
-  if (suffixId.length === 1) return suffixId[0];
-
+  const matches = [
+    s => s.tag?.toLowerCase() === ql,
+    s => s.sessionId?.toLowerCase() === ql,
+    s => s.shortId?.toLowerCase() === ql,
+    s => s.sessionFile?.toLowerCase() === ql,
+    s => ql.length >= 6 && s.sessionId?.toLowerCase().endsWith(ql),
+    s => s.tag?.toLowerCase().startsWith(ql),
+  ];
+  for (const predicate of matches) {
+    const hits = sessions.filter(predicate);
+    if (hits.length > 1) throw new Error(`Target "${ql}" matched ${hits.length} sessions. Use a full terminal tag.`);
+    if (hits.length === 1) return hits[0];
+  }
   return null;
 }
 
@@ -783,12 +788,16 @@ export function resolveSession(target, { includeClosed = false } = {}) {
 
   // 快速路径：先在不启动 PowerShell CIM 且不全盘扫历史会话的前提下按活终端精确匹配（< 10 ms）。
   const fastLive = collectLiveSessions({ includeLegacy: false });
-  const fastHit = matchTargetInList(fastLive, ql);
-  if (fastHit) return fastHit;
+  const exactTag = fastLive.find(s => s.tag?.toLowerCase() === ql);
+  if (exactTag) return exactTag;
+  if (ql.endsWith(".jsonl")) {
+    const hit = matchTargetInList(fastLive, ql);
+    if (hit) return hit;
+  }
 
   // 若传入存在的绝对 .jsonl 路径且允许已关闭会话，直接读单个文件元数据，不扫全盘 2000+ 会话。
   if (includeClosed && ql.endsWith(".jsonl") && existsSync(q)) {
-    const namesMap = loadNamesMap();
+    const namesMap = readSessionNames();
     const meta = readSessionMeta(q, namesMap);
     if (meta.cwd) {
       return {
@@ -823,12 +832,6 @@ export function resolveSession(target, { includeClosed = false } = {}) {
   const exactHit = matchTargetInList(sessions, ql);
   if (exactHit) return exactHit;
 
-  const exactShortId = sessions.filter((s) => (s.shortId || "").toLowerCase() === ql);
-  const suffixId =
-    ql.length >= 6
-      ? sessions.filter((s) => s.sessionId && s.sessionId.toLowerCase().endsWith(ql))
-      : [];
-
   const wsOrTitle = sessions.filter(
     (s) =>
       (s.workspace || "").toLowerCase().includes(ql) ||
@@ -837,14 +840,7 @@ export function resolveSession(target, { includeClosed = false } = {}) {
   );
   if (wsOrTitle.length === 1) return wsOrTitle[0];
 
-  const candidates =
-    exactShortId.length > 1
-      ? exactShortId
-      : prefixTag.length > 1
-        ? prefixTag
-        : suffixId.length > 1
-          ? suffixId
-          : wsOrTitle;
+  const candidates = wsOrTitle;
 
   if (candidates.length === 0) {
     throw new Error(
@@ -868,22 +864,28 @@ export async function sendHostCommand(payload, timeoutMs = 10000) {
   mkdirSync(hostReceiptsDir, { recursive: true });
   const cmdFile = join(hostCmdDir, `${msgId}.json`);
   const receiptFile = join(hostReceiptsDir, `${msgId}.json`);
-  writeJsonAtomic(cmdFile, { id: msgId, ...payload });
-
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() <= deadline) {
-    if (existsSync(receiptFile)) {
-      const receipt = readJsonSafe(receiptFile);
-      if (receipt) {
-        if (!receipt.ok) {
-          throw new Error(`PiDesk host rejected ${payload.action}: ${receipt.error || "unknown_error"}`);
+  writeJsonAtomic(cmdFile, { ...payload, id: msgId, expires: deadline });
+
+  try {
+    while (Date.now() <= deadline) {
+      if (existsSync(receiptFile)) {
+        const receipt = readJsonSafe(receiptFile);
+        if (receipt) {
+          if (!receipt.ok) {
+            throw new Error(`PiDesk host rejected ${payload.action}: ${receipt.error || "unknown_error"}`);
+          }
+          return receipt;
         }
-        return receipt;
       }
+      await new Promise((r) => setTimeout(r, 40));
     }
-    await new Promise((r) => setTimeout(r, 40));
+    throw new Error(`Timed out waiting ${timeoutMs}ms for PiDesk host receipt (${payload.action}).`);
+  } finally {
+    // 超时/出错后收回请求，避免宿主稍后重启或空闲时把已放弃的动作补执行。
+    removeFileQuietly(cmdFile);
+    removeFileQuietly(receiptFile);
   }
-  throw new Error(`Timed out waiting ${timeoutMs}ms for PiDesk host receipt (${payload.action}).`);
 }
 
 function waitForTermReady(tag, timeoutMs = 15000) {
@@ -972,7 +974,10 @@ export async function openSession({
     const cfg = await configureSession(receipt.tag, { sessionName, thinkingLevel });
     configureReceipt = cfg.receipt;
   }
-  const live = collectLiveSessions().find((s) => s.tag.toLowerCase() === receipt.tag.toLowerCase());
+  // 刚打开的终端来自宿主 state.json / wt.json，legacy 进程扫描只会白白启动 PowerShell CIM。
+  const live = collectLiveSessions({ includeLegacy: false }).find(
+    (s) => s.tag && s.tag.toLowerCase() === receipt.tag.toLowerCase(),
+  );
   return {
     receipt,
     ...(configureReceipt ? { configureReceipt } : {}),
@@ -1002,17 +1007,23 @@ export async function sendInboxCommand(session, payload, timeoutMs = 8000) {
 
   const msgFile = join(inboxDir, `${msgId}.json`);
   const receiptFile = join(receiptsDir, `${msgId}.json`);
-  writeJsonAtomic(msgFile, { id: msgId, ...payload });
-
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() <= deadline) {
-    if (existsSync(receiptFile)) {
-      const receipt = readJsonSafe(receiptFile);
-      if (receipt) return receipt;
+  writeJsonAtomic(msgFile, { ...payload, id: msgId, expires: deadline });
+
+  try {
+    while (Date.now() <= deadline) {
+      if (existsSync(receiptFile)) {
+        const receipt = readJsonSafe(receiptFile);
+        if (receipt) return receipt;
+      }
+      await new Promise((r) => setTimeout(r, 40));
     }
-    await new Promise((r) => setTimeout(r, 40));
+    throw new Error(`Timed out waiting ${timeoutMs}ms for receipt from session ${session.shortId} (${session.tag}).`);
+  } finally {
+    // 超时后收回消息文件，避免终端稍后才拉取到并执行已放弃的 send/configure/abort。
+    removeFileQuietly(msgFile);
+    removeFileQuietly(receiptFile);
   }
-  throw new Error(`Timed out waiting ${timeoutMs}ms for receipt from session ${session.shortId} (${session.tag}).`);
 }
 
 export async function configureSession(target, { model, thinkingLevel, sessionName, timeoutMs = 8000 } = {}) {
@@ -1107,7 +1118,8 @@ export async function closeSession(target) {
 }
 
 export async function listModels(target) {
-  const live = collectLiveSessions().filter((s) => s.inboxReady);
+  // legacy 进程分支永远没有 inbox，扫描 CIM 对 list_models 没有意义。
+  const live = collectLiveSessions({ includeLegacy: false }).filter((s) => s.inboxReady);
   let session = null;
   if (target) {
     session = resolveSession(target);

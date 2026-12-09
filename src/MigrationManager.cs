@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -257,22 +258,43 @@ internal static class MigrationManager
             var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
             var imported = 0;
 
-            foreach (var (stagePath, dest, relWin) in stagedFiles)
+            // 逐个原子替换：先写同目录临时文件再改名；任一文件失败就回滚已导入的部分，避免用户拿到半套配置。
+            var applied = new List<(string Dest, string? Backup)>();
+            try
             {
-                var destDir = Path.GetDirectoryName(dest);
-                if (!string.IsNullOrEmpty(destDir)) Directory.CreateDirectory(destDir);
-
-                if (File.Exists(dest))
+                foreach (var (stagePath, dest, relWin) in stagedFiles)
                 {
-                    backupDir ??= Path.Combine(agentDir, ".codex", "trash", $"import-backup-{stamp}");
-                    var backupTarget = Path.Combine(backupDir, relWin);
-                    var backupParent = Path.GetDirectoryName(backupTarget);
-                    if (!string.IsNullOrEmpty(backupParent)) Directory.CreateDirectory(backupParent);
-                    File.Copy(dest, backupTarget, overwrite: true);
-                }
+                    var destDir = Path.GetDirectoryName(dest);
+                    if (!string.IsNullOrEmpty(destDir)) Directory.CreateDirectory(destDir);
 
-                File.Copy(stagePath, dest, overwrite: true);
-                imported += 1;
+                    string? backup = null;
+                    var temp = $"{dest}.{Guid.NewGuid():N}.import.tmp";
+                    try
+                    {
+                        File.Copy(stagePath, temp);
+                        if (File.Exists(dest))
+                        {
+                            backupDir ??= Path.Combine(agentDir, ".codex", "trash", $"import-backup-{stamp}-{Guid.NewGuid():N}");
+                            backup = Path.Combine(backupDir, relWin);
+                            Directory.CreateDirectory(Path.GetDirectoryName(backup)!);
+                            File.Replace(temp, dest, backup);
+                        }
+                        else File.Move(temp, dest);
+                    }
+                    catch
+                    {
+                        try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+                        throw;
+                    }
+
+                    applied.Add((dest, backup));
+                    imported += 1;
+                }
+            }
+            catch
+            {
+                RollbackImported(applied, backupDir);
+                throw;
             }
 
             var (authStatus, authSource) = TryEnsureLocalCpaAuth(agentDir, homeDir);
@@ -289,6 +311,29 @@ internal static class MigrationManager
             }
         }
     }
+
+    /// 导入中途失败时把已替换的文件恢复成旧内容、删掉本次新建的文件，避免留下新旧混杂的配置。
+    private static void RollbackImported(List<(string Dest, string? Backup)> applied, string? backupDir)
+    {
+        var failed = new List<string>();
+        for (var i = applied.Count - 1; i >= 0; i--)
+        {
+            var (dest, backup) = applied[i];
+            try
+            {
+                if (backup is null) File.Delete(dest);
+                else File.Move(backup, dest, overwrite: true);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                failed.Add(dest);
+            }
+        }
+        if (failed.Count > 0) throw new IOException($"还原 {failed.Count} 个文件失败。备份位置：{backupDir}。受影响文件：{string.Join(", ", failed)}");
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateDirectoryW(string path, IntPtr security);
 
     private static (CpaAuthSeedStatus Status, string? Source) TryEnsureLocalCpaAuth(string agentDir, string homeDir)
     {
@@ -371,42 +416,35 @@ internal static class MigrationManager
         Directory.CreateDirectory(agentDir);
         var json = root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n";
 
-        if (!authExisted)
-        {
-            try
-            {
-                using var fs = new FileStream(authPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-                using var sw = new StreamWriter(fs, new UTF8Encoding(false));
-                sw.Write(json);
-                return (CpaAuthSeedStatus.Seeded, resolvedSource);
-            }
-            catch (IOException)
-            {
-                // 期间其他进程刚创建了 auth.json，不覆盖。
-                return (CpaAuthSeedStatus.SkippedInvalidExisting, authPath);
-            }
-        }
-
-        // 覆盖前必须备份成功，且复核文件在读取后未被其他进程修改。
+        // Pi AuthStorage 的 proper-lockfile 在 auth.json 旁原子创建 .lock 目录。
+        if (new FileInfo(authPath).LinkTarget is not null) return (CpaAuthSeedStatus.SkippedInvalidExisting, authPath);
+        var lockPath = authPath + ".lock";
+        if (!CreateDirectoryW(lockPath, IntPtr.Zero)) return (CpaAuthSeedStatus.SkippedInvalidExisting, authPath);
+        var tmp = $"{authPath}.{Guid.NewGuid():N}.tmp";
         try
         {
-            var bakDir = Path.Combine(agentDir, ".codex", "trash", $"auth-backup-{DateTime.Now:yyyyMMdd-HHmmss}");
-            Directory.CreateDirectory(bakDir);
-            File.Copy(authPath, Path.Combine(bakDir, "auth.json"), overwrite: true);
+            File.WriteAllText(tmp, json, new UTF8Encoding(false));
+            if (authExisted)
+            {
+                var current = new FileInfo(authPath);
+                if (!current.Exists || current.Length != origAuthLen || current.LastWriteTimeUtc != origAuthMtimeUtc)
+                    return (CpaAuthSeedStatus.SkippedInvalidExisting, authPath);
+                var backup = Path.Combine(agentDir, ".codex", "trash", $"auth-backup-{Guid.NewGuid():N}", "auth.json");
+                Directory.CreateDirectory(Path.GetDirectoryName(backup)!);
+                File.Replace(tmp, authPath, backup);
+            }
+            else File.Move(tmp, authPath);
+            return (CpaAuthSeedStatus.Seeded, resolvedSource);
         }
-        catch
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             return (CpaAuthSeedStatus.SkippedInvalidExisting, authPath);
         }
-
-        var recheck = new FileInfo(authPath);
-        if (!recheck.Exists || recheck.Length != origAuthLen || recheck.LastWriteTimeUtc != origAuthMtimeUtc)
-            return (CpaAuthSeedStatus.SkippedInvalidExisting, authPath);
-
-        var tmp = $"{authPath}.{Environment.ProcessId}.tmp";
-        File.WriteAllText(tmp, json, new UTF8Encoding(false));
-        File.Move(tmp, authPath, overwrite: true);
-        return (CpaAuthSeedStatus.Seeded, resolvedSource);
+        finally
+        {
+            try { File.Delete(tmp); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            try { Directory.Delete(lockPath); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
     }
 
     private static List<string> LocalCpaConfigCandidates(string homeDir)

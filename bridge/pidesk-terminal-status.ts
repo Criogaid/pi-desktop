@@ -6,7 +6,11 @@ type MessageContent = string | Array<TextContent | ImageContent>;
 
 interface InboxMessage {
   id?: string;
-  action?: "send" | "configure" | "abort" | "list_models";
+  action?: "send" | "configure" | "abort" | "list_models" | "shutdown";
+  pid?: number;
+  procStartMs?: number;
+  expires?: number;
+  file?: string;
   content?: MessageContent;
   deliverAs?: "followUp" | "steer";
   expandPromptTemplates?: boolean;
@@ -190,6 +194,18 @@ export default function (pi: ExtensionAPI) {
 
             const msgId = typeof payload?.id === "string" && payload.id.length > 0 ? payload.id : fileStem;
             const action = payload?.action ?? "send";
+
+            if (typeof payload.expires === "number" && Date.now() > payload.expires) continue;
+            if (action === "shutdown") {
+              const file = lastCtx?.sessionManager.getSessionFile?.();
+              if (lastCtx && file && typeof payload.file === "string" && file.toLowerCase() === payload.file.toLowerCase()
+                && payload.pid === process.pid && payload.procStartMs === procStartMs
+                && typeof payload.expires === "number" && Date.now() <= payload.expires
+                && (!payload.onlyIfIdle || (workingSince === null && lastCtx.isIdle()))) {
+                lastCtx.shutdown();
+              }
+              continue;
+            }
 
             if (action === "list_models") {
               const all = (lastCtx?.modelRegistry?.getAll() ?? []).map((m) => ({

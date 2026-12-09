@@ -1,4 +1,6 @@
 using System.IO;
+using Microsoft.Win32.SafeHandles;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -61,6 +63,7 @@ public static class Sessions
     private static bool _archivedDirty;
     private static bool _indexDirty;
     private static bool _legacyTrashMigrated;
+    private static bool _archivedLoadUnreliable;
 
     public static string AgentDir => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".pi", "agent");
@@ -76,28 +79,18 @@ public static class Sessions
     {
         MigrateLegacyTrashOnce();
         var byDir = new Dictionary<string, WorkspaceItem>(StringComparer.OrdinalIgnoreCase);
-        if (!Directory.Exists(Root)) return new List<WorkspaceItem>();
 
         // 根目录枚举失败时抛出，让调用方保留上次完整快照而非误清空侧栏。
-        var dirs = Directory.EnumerateDirectories(Root).ToList();
+        List<string> dirs;
+        try { dirs = Directory.GetDirectories(Root).ToList(); }
+        catch (DirectoryNotFoundException) { return new(); }
 
         var seenFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var scannedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var dir in dirs)
         {
-            List<string> files;
-            try
-            {
-                files = Directory.EnumerateFiles(dir, "*.jsonl").ToList();
-            }
-            catch (IOException)
-            {
-                continue;
-            }
-            catch (UnauthorizedAccessException)
-            {
-                continue;
-            }
+            // 任一目录读取失败时由调用方保留上一次完整快照并重试。
+            var files = Directory.GetFiles(dir, "*.jsonl");
             scannedDirs.Add(Path.GetFullPath(dir));
 
             foreach (var file in files)
@@ -159,10 +152,12 @@ public static class Sessions
         lock (ArchivedSync) return new HashSet<string>(Archived.Keys, StringComparer.OrdinalIgnoreCase);
     }
 
-    public static void SetArchived(string file, bool archived, DateTime? sessionUpdatedAt = null)
+    public static bool SetArchived(string file, bool archived, DateTime? sessionUpdatedAt = null)
     {
         lock (ArchivedSync)
         {
+            var hadEntry = Archived.TryGetValue(file, out var previous);
+            var wasDirty = _archivedDirty;
             if (archived)
             {
                 var baseline = DateTime.UtcNow;
@@ -178,7 +173,12 @@ public static class Sessions
                 Archived.Remove(file);
             }
             _archivedDirty = true;
-            FlushArchivedLocked();
+            if (FlushArchivedLocked()) return true;
+            // 落盘失败就恢复原状，界面不会显示一个磁盘上并不存在的归档结果。
+            if (hadEntry) Archived[file] = previous;
+            else Archived.Remove(file);
+            _archivedDirty = wasDirty;
+            return false;
         }
     }
 
@@ -217,23 +217,30 @@ public static class Sessions
 
     public static int ArchiveMany(IEnumerable<SessionItem> targets)
     {
-        lock (ArchivedSync)
+        lock (Sync)
         {
-            var nowUtc = DateTime.UtcNow;
-            var count = 0;
-            foreach (var session in targets)
+            lock (ArchivedSync)
             {
-                if (Archived.ContainsKey(session.File)) continue;
-                var baseline = session.UpdatedAt.ToUniversalTime();
-                Archived[session.File] = baseline > nowUtc ? baseline : nowUtc;
-                count += 1;
-            }
-            if (count > 0)
-            {
+                var nowUtc = DateTime.UtcNow;
+                var added = new List<string>();
+                foreach (var session in targets)
+                {
+                    if (Archived.ContainsKey(session.File)) continue;
+                    // 只做一次存在性检查：文件已被移走或删掉就不留幽灵归档条目。
+                    if (!File.Exists(session.File)) continue;
+                    var baseline = session.UpdatedAt.ToUniversalTime();
+                    Archived[session.File] = baseline > nowUtc ? baseline : nowUtc;
+                    added.Add(session.File);
+                }
+                if (added.Count == 0) return 0;
+                var wasDirty = _archivedDirty;
                 _archivedDirty = true;
-                FlushArchivedLocked();
+                if (FlushArchivedLocked()) return added.Count;
+                // 落盘失败就撤销内存改动并如实返回 0，不把没保存的归档报成成功。
+                foreach (var file in added) Archived.Remove(file);
+                _archivedDirty = wasDirty;
+                return 0;
             }
-            return count;
         }
     }
 
@@ -248,6 +255,79 @@ public static class Sessions
 
     public sealed record DeleteCandidate(string File, long ExpectedLength, DateTime ExpectedMtimeUtc);
 
+    private enum DeleteOutcome { Deleted, Missing, Changed, Failed }
+
+    private const int FileDispositionInfoClass = 4;
+    private const int ErrorFileNotFound = 2;
+    private const int ErrorPathNotFound = 3;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileDispositionInfo
+    {
+        [MarshalAs(UnmanagedType.U1)]
+        public bool DeleteFile;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share, IntPtr security,
+        FileMode disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetFileInformationByHandle(
+        SafeFileHandle handle, int fileInformationClass, ref FileDispositionInfo info, int bufferSize);
+
+    /// 在同一个句柄上校验长度与修改时间并置删除位，彻底避开路径被替换或期间又被追加消息的竞态。
+    /// 只有读写共享被拒绝（Pi 仍持有写句柄）时才算「期间发生变化」跳过，绝不强删。
+    private static DeleteOutcome TryDeleteUnchanged(string file, long? expectedLength, DateTime? expectedMtimeUtc)
+    {
+        try
+        {
+            const uint readAndDelete = 0x80000000 | 0x00010000;
+            using var handle = CreateFileW(file, readAndDelete, FileShare.Read, IntPtr.Zero, FileMode.Open, 0, IntPtr.Zero);
+            if (handle.IsInvalid) return Marshal.GetLastWin32Error() switch
+            {
+                ErrorFileNotFound or ErrorPathNotFound => DeleteOutcome.Missing,
+                32 or 33 => DeleteOutcome.Changed,
+                _ => DeleteOutcome.Failed,
+            };
+            if ((expectedLength is { } length && length != RandomAccess.GetLength(handle)) ||
+                (expectedMtimeUtc is { } mtime && mtime != File.GetLastWriteTimeUtc(handle)))
+            {
+                return DeleteOutcome.Changed;
+            }
+            // 按当前句柄置删除位：即使路径随后被换成别的文件，也不会误删后来者。
+            var disposition = new FileDispositionInfo { DeleteFile = true };
+            if (SetFileInformationByHandle(handle, FileDispositionInfoClass, ref disposition, Marshal.SizeOf<FileDispositionInfo>()))
+                return DeleteOutcome.Deleted;
+            var error = Marshal.GetLastWin32Error();
+            return error is ErrorFileNotFound or ErrorPathNotFound ? DeleteOutcome.Missing : DeleteOutcome.Failed;
+        }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return DeleteOutcome.Missing;
+        }
+        catch (IOException)
+        {
+            // 共享冲突或被占用：会话文件正在被写入，按发生变化跳过。
+            return DeleteOutcome.Changed;
+        }
+        catch (Exception)
+        {
+            return DeleteOutcome.Failed;
+        }
+    }
+
+    /// 删除成功后同步丢掉索引、归档与名字缓存，避免下次写盘时把幽灵条目带回去。
+    private static void ForgetTracking(string file)
+    {
+        if (Cache.Remove(file)) _indexDirty = true;
+        lock (ArchivedSync)
+        {
+            if (Archived.Remove(file)) _archivedDirty = true;
+        }
+        if (Names.Remove(file)) _namesDirty = true;
+    }
+
     public static (List<string> Removed, int Deleted, int Skipped, int Failed) DeleteManyPermanently(IEnumerable<DeleteCandidate> targets)
     {
         lock (Sync)
@@ -258,39 +338,20 @@ public static class Sessions
             var failed = 0;
             foreach (var candidate in targets)
             {
-                try
+                var outcome = TryDeleteUnchanged(candidate.File, candidate.ExpectedLength, candidate.ExpectedMtimeUtc);
+                if (outcome == DeleteOutcome.Changed)
                 {
-                    var fi = new FileInfo(candidate.File);
-                    if (!fi.Exists)
-                    {
-                        if (Cache.Remove(candidate.File)) _indexDirty = true;
-                        lock (ArchivedSync)
-                        {
-                            if (Archived.Remove(candidate.File)) _archivedDirty = true;
-                        }
-                        if (Names.Remove(candidate.File)) _namesDirty = true;
-                        removed.Add(candidate.File);
-                        continue;
-                    }
-                    if (fi.Length != candidate.ExpectedLength || fi.LastWriteTimeUtc != candidate.ExpectedMtimeUtc)
-                    {
-                        skipped += 1;
-                        continue;
-                    }
-                    File.Delete(candidate.File);
-                    if (Cache.Remove(candidate.File)) _indexDirty = true;
-                    lock (ArchivedSync)
-                    {
-                        if (Archived.Remove(candidate.File)) _archivedDirty = true;
-                    }
-                    if (Names.Remove(candidate.File)) _namesDirty = true;
-                    removed.Add(candidate.File);
-                    deleted += 1;
+                    skipped += 1;
+                    continue;
                 }
-                catch (Exception)
+                if (outcome == DeleteOutcome.Failed)
                 {
                     failed += 1;
+                    continue;
                 }
+                ForgetTracking(candidate.File);
+                removed.Add(candidate.File);
+                if (outcome == DeleteOutcome.Deleted) deleted += 1;
             }
             FlushArchived();
             FlushNames();
@@ -303,37 +364,16 @@ public static class Sessions
     {
         lock (Sync)
         {
-            var fi = new FileInfo(file);
-            if (!fi.Exists)
-            {
-                if (Cache.Remove(file)) _indexDirty = true;
-                lock (ArchivedSync)
-                {
-                    if (Archived.Remove(file)) _archivedDirty = true;
-                }
-                FlushArchived();
-                FlushIndex(force: true);
-                return false;
-            }
-            if ((expectedLength is { } len && fi.Length != len)
-                || (expectedMtimeUtc is { } mtime && fi.LastWriteTimeUtc != mtime))
-            {
-                throw new IOException("会话文件在确认期间发生了变化，已中止删除。");
-            }
-            File.Delete(file);
-            if (Cache.Remove(file)) _indexDirty = true;
-            lock (ArchivedSync)
-            {
-                if (Archived.Remove(file)) _archivedDirty = true;
-            }
+            var outcome = TryDeleteUnchanged(file, expectedLength, expectedMtimeUtc);
+            if (outcome is DeleteOutcome.Deleted or DeleteOutcome.Missing) ForgetTracking(file);
             FlushArchived();
-            if (Names.Remove(file))
-            {
-                _namesDirty = true;
-                FlushNames();
-            }
+            FlushNames();
             FlushIndex(force: true);
-            return true;
+            if (outcome == DeleteOutcome.Changed)
+                throw new IOException("会话文件在确认期间发生了变化，已中止删除。");
+            if (outcome == DeleteOutcome.Failed)
+                throw new IOException("删除会话文件失败，文件可能被其他程序占用。");
+            return outcome == DeleteOutcome.Deleted;
         }
     }
 
@@ -617,7 +657,7 @@ public static class Sessions
     }
 
     /// 把旧版物理归档到 sessions-trash 里的 .jsonl 迁回 sessions 目录并标记为软归档，
-    /// 若活文件缺少 session 头且与 trash 文件首尾衔接，自动无损拼接；已有完整活文件的不覆盖。
+    /// 目标路径已有文件时保留原件，遇到缺失会话头的文件记录待人工核对。
     private static void MigrateLegacyTrashOnce()
     {
         if (_legacyTrashMigrated) return;
@@ -714,7 +754,7 @@ public static class Sessions
         lock (ArchivedSync)
         {
             if (!Archived.TryGetValue(item.File, out var archivedAtUtc)) return;
-            if (item.UpdatedAt.ToUniversalTime() > archivedAtUtc.AddSeconds(1))
+            if (item.UpdatedAt.ToUniversalTime() > archivedAtUtc)
             {
                 Archived.Remove(item.File);
                 _archivedDirty = true;
@@ -727,9 +767,11 @@ public static class Sessions
         lock (ArchivedSync) FlushArchivedLocked();
     }
 
-    private static void FlushArchivedLocked()
+    /// 返回 false 表示这次归档状态没有落到磁盘（调用方必须如实回报失败）。
+    private static bool FlushArchivedLocked()
     {
-        if (!_archivedDirty) return;
+        if (!_archivedDirty) return true;
+        if (_archivedLoadUnreliable) return false;
         try
         {
             var dir = Path.GetDirectoryName(ArchivedPath)!;
@@ -738,10 +780,12 @@ public static class Sessions
             File.WriteAllText(temp, JsonSerializer.Serialize(Archived));
             File.Move(temp, ArchivedPath, overwrite: true);
             _archivedDirty = false;
+            return true;
         }
         catch (Exception)
         {
             // 保留 _archivedDirty，让下次写入重试
+            return false;
         }
     }
 
@@ -812,19 +856,16 @@ public static class Sessions
         var map = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            if (File.Exists(ArchivedPath))
-            {
-                var parsed = JsonSerializer.Deserialize<Dictionary<string, DateTime>>(File.ReadAllText(ArchivedPath));
-                if (parsed is not null)
-                {
-                    foreach (var pair in parsed)
-                        map[pair.Key] = DateTime.SpecifyKind(pair.Value, DateTimeKind.Utc);
-                }
-            }
+            var parsed = JsonSerializer.Deserialize<Dictionary<string, DateTime>>(File.ReadAllText(ArchivedPath));
+            if (parsed is null) throw new JsonException("归档索引为空。");
+            foreach (var pair in parsed)
+                map[pair.Key] = pair.Value.Kind == DateTimeKind.Unspecified ? DateTime.SpecifyKind(pair.Value, DateTimeKind.Utc) : pair.Value.ToUniversalTime();
         }
-        catch (Exception)
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
         {
-            // 归档索引损坏时忽略并重新建立
+            _archivedLoadUnreliable = true;
+            TerminalWindow.Log($"无法读取归档索引，保留原文件：{error.Message}");
         }
         return map;
     }

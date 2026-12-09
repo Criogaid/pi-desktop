@@ -23,16 +23,16 @@ const SERVER_INSTRUCTIONS = `PiDesk MCP orchestration rules:
    - NEVER restrict one conversation to a single Pi session. Decide session topology upfront by dependency structure and wall-clock efficiency, without waiting for the user to explicitly ask for multiple sessions.
    - PARALLEL (proactively open 2-N Pi sessions): Whenever work splits into independent workstreams — e.g. multiple workspaces/repos, disjoint modules or file sets, independent bug fixes, parallel research/audit alongside implementation, or independent verification tracks — call open_session(..., activate=false, sessionName="<workstream>") multiple times, dispatch all of them concurrently via send_message, and watch them asynchronously (one background wait per session for immediate per-stream wakeup, or pidesk-ctl wait-many for a batch). When multiple sessions edit the SAME git repo, assign explicit non-overlapping file/module scopes (or separate git worktrees) to prevent edit conflicts. Keep active concurrency practical (typically 2-4 sessions unless more clearly speeds delivery; avoid overlapping heavy full builds/benchmarks on the same repo/CPU).
    - SERIAL (reuse 1 Pi session): When steps have strict sequential dependencies, modify the same files/interfaces together, or are small enough that splitting adds coordination overhead instead of speed.
-2. Adaptive 3-Tier Watchdog for Long-Running Tasks (MANDATORY): Whenever you dispatch long-running task(s) to Pi session(s) via send_message and wait in the background, you MUST ALSO schedule an adaptive check-in timer (auto-cancelled if the wait task completes earlier) using ONLY three fixed tiers: 3 min (180s), 10 min (600s), and 20 min (1200s). Start at 3 min (180s). When running multiple Pi sessions in parallel, use ONE shared watchdog timer that checks all still-running sessions concisely in a single wakeup.
-3. Low-Token Check-In: On each check-in, call read_session(target, turns=1, tailMessages=6, maxChars=800, includeToolCalls=true) so only essential status, latest summary, and recent tool names/errors are returned. Keep check-ins concise to minimize token usage.
-4. Immediate Live Steering (Code/Architecture Only): The moment you detect repeated code/build/layout errors (>=2 retries on the same technical failure), scope/architecture drift, or wasted loops, IMMEDIATELY call send_message(target, message, mode="steer") to inject a concrete course correction into the active turn.
+2. Dynamic Watchdog for Long-Running Tasks (MANDATORY, HARD CAP <= 10 min / 600s): Whenever you dispatch task(s) to Pi session(s) via send_message and wait in the background, you MUST ALSO schedule a check-in timer (auto-cancelled if the wait task completes earlier). Choose the interval dynamically by task phase and expected speed (e.g. 60-180s during fast screening, risky changes, or right after steering; up to at most 600s for steady long runs — NEVER exceed 10 min / 600s). When running multiple Pi sessions in parallel, use ONE shared watchdog timer that checks all still-running sessions concisely in a single wakeup.
+3. Purpose of Watchdog Check-Ins (Fastest, Best Execution — NOT Just Error Watching): On each check-in, call read_session(target, turns=1, tailMessages=6, maxChars=800, includeToolCalls=true) and actively judge: (a) is the output/direction right? (b) is there a faster or better approach than what the session is currently doing? (c) are intermediate numbers, iteration counts, and wall time justifying the work? NEVER treat "no errors" as healthy.
+4. Immediate Live Steering & Course Correction: The moment you spot a wrong direction, a clearly faster/better approach, wasted compute (e.g. heavy multi-seed runs on candidates already slower on 1-2 seeds), or repeated technical failures (>=2 retries), IMMEDIATELY call send_message(target, message, mode="steer") to inject a concrete course correction into the active turn (or abort_session if the current approach must be scrapped). Never wait for a suboptimal run to finish before intervening.
 5. Strict Non-Interference Boundaries (HARD RULES):
    - NEVER switch any Pi session's model without explicit user instruction.
    - NEVER call abort_session or intervene when Pi hits 503, 429, rate limits, or other API/server errors; leave retry/backoff entirely to Pi's built-in backoff plugin.
-   - Scope boundary: ONLY govern task direction, architecture, and code quality — NEVER interfere with server/API/account availability issues.
-6. Adaptive Tier Adjustment (3m / 10m / 20m ONLY):
-   - Confirmed healthy / on track (or waiting on API backoff): step DOWN frequency (3m -> 10m -> 20m).
-   - Technical/direction problems detected or just steered: step UP frequency back to 3m (180s) until verified resolved.`;
+   - Scope boundary: ONLY govern task direction, architecture, cost/compute efficiency, and code quality — NEVER interfere with server/API/account availability issues.
+6. Dynamic Interval Adjustment (ALWAYS <= 600s):
+   - Confirmed making real progress on track (or waiting on API backoff): relax interval dynamically as appropriate, capped strictly at <= 10 min (600s).
+   - Slow/wasted runs, technical/direction problems detected, or just steered: tighten interval to 1-3 min (60-180s) until verified resolved.`;
 
 const TOOLS = [
   {
@@ -157,7 +157,7 @@ const TOOLS = [
   {
     name: "send_message",
     description:
-      "Send a task or follow-up prompt into a live PiDesk Pi session non-blockingly. Can be called concurrently across multiple Pi sessions to execute independent workstreams in parallel. Returns baseTurnSeq and the exact background waitCommand to watch for agent_settled. For long-running tasks, pair background waits with a shared adaptive 3-tier watchdog timer (3m/10m/20m) and use mode='steer' immediately to correct drift or repeated technical errors.",
+      "Send a task or follow-up prompt into a live PiDesk Pi session non-blockingly. Can be called concurrently across multiple Pi sessions to execute independent workstreams in parallel. Returns baseTurnSeq and the exact background waitCommand to watch for agent_settled. For long-running tasks, pair background waits with a shared dynamic watchdog timer (interval chosen by phase, hard-capped at <= 10 min / 600s) and use mode='steer' immediately to stop wasted compute, drift, or repeated technical errors.",
     inputSchema: {
       type: "object",
       required: ["target", "message"],
