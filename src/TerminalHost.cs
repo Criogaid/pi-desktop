@@ -101,6 +101,9 @@ internal static class Native
     [DllImport("user32.dll")]
     public static extern IntPtr GetParent(IntPtr hwnd);
 
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetDesktopWindow();
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int maxCount);
 
@@ -1481,6 +1484,13 @@ internal sealed class TerminalHost : HwndHost
         var failedTags = new List<string>();
         var fallbackRebuild = new List<RebuildSession>();
 
+        var desktop = Native.GetDesktopWindow();
+        static bool IsDetachedFromContainer(IntPtr h, IntPtr desk)
+        {
+            var parent = Native.GetParent(h);
+            return parent == IntPtr.Zero || parent == desk;
+        }
+
         foreach (var window in _windows.Values.ToList())
         {
             if (window.Handle == IntPtr.Zero) window.Handle = window.FindHandle();
@@ -1493,14 +1503,16 @@ internal sealed class TerminalHost : HwndHost
                     Native.SetWindowPos(window.Container, IntPtr.Zero, 0, 0, 0, 0, hideFlags);
 
                 // 先趁 WS_CHILD 状态脱离父容器，再恢复顶层样式，避免 cross-process 所有者关系牵连销毁 WT 窗口。
-                for (var attempt = 0; attempt < 3 && Native.GetParent(hwnd) != IntPtr.Zero; attempt++)
+                // 注意：WS_CHILD 状态下 SetParent(hwnd, NULL) 会把父窗口设为桌面，此时 GetParent 返回 GetDesktopWindow() 而非 0。
+                for (var attempt = 0; attempt < 3 && !IsDetachedFromContainer(hwnd, desktop); attempt++)
                 {
                     Native.SetParent(hwnd, IntPtr.Zero);
-                    if (Native.GetParent(hwnd) != IntPtr.Zero) Thread.Sleep(30);
+                    if (!IsDetachedFromContainer(hwnd, desktop)) Thread.Sleep(30);
                 }
 
-                if (Native.GetParent(hwnd) != IntPtr.Zero)
+                if (!IsDetachedFromContainer(hwnd, desktop))
                 {
+                    TerminalWindow.Log($"错误：SetParent 脱离容器失败 tag={window.Tag} hwnd=0x{hwnd:X} parent=0x{Native.GetParent(hwnd):X}");
                     failedTags.Add(window.Tag);
                     Native.SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, (hideFlags & ~Native.SWP_HIDEWINDOW) | Native.SWP_SHOWWINDOW);
                     continue;
