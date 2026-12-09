@@ -98,14 +98,24 @@ public sealed class WorkspaceVm
     public bool Active { get; set; }
 
     public bool Expanded { get; set; } = true;
+}
 
-    public int RemainingCount { get; set; }
+/// 工作区末尾的「展开更多历史会话」行。
+public sealed class SessionsMoreVm
+{
+    public required string Cwd { get; init; }
 
-    public bool ShowMoreButton => Expanded && RemainingCount > 0;
+    public required string Text { get; init; }
+}
 
-    public string MoreSessionsText => $"展开更多历史会话（还有 {RemainingCount} 条）";
+public enum ListMoreKind { Workspaces, Archived }
 
-    public List<SessionVm> Sessions { get; set; } = new();
+/// 侧栏列表末尾的「显示更多工作区 / 加载更多已归档」行。
+public sealed class ListMoreVm
+{
+    public required ListMoreKind Kind { get; init; }
+
+    public required string Text { get; init; }
 }
 
 public partial class MainWindow : Window
@@ -156,6 +166,9 @@ public partial class MainWindow : Window
     private readonly HashSet<string> _collapsed = new(StringComparer.OrdinalIgnoreCase);
     private const int DefaultSessionsPerWorkspace = 15;
     private const int MaxSearchResults = 60;
+    private const int DefaultWorkspaceCount = 30;
+    private const int WorkspacePageSize = 30;
+    private int _workspaceLimit = DefaultWorkspaceCount;
     private List<string> _workOrder = new();
     private List<WorkspaceItem> _loaded = new();
     private string? _activeKey;
@@ -739,6 +752,12 @@ public partial class MainWindow : Window
         var fresh = allCwds.Where(cwd => !known.Contains(cwd)).ToList();
         if (fresh.Count > 0)
         {
+            // 新出现的工作区按最近活跃排在前面（首次启动时全部都是新的），之后沿用用户拖拽的顺序。
+            var latest = _loaded.ToDictionary(
+                w => w.Cwd,
+                w => w.Sessions.Count > 0 ? w.Sessions.Max(s => s.UpdatedAt) : DateTime.MinValue,
+                StringComparer.OrdinalIgnoreCase);
+            fresh = fresh.OrderByDescending(cwd => latest.GetValueOrDefault(cwd, DateTime.MaxValue)).ToList();
             var alive = new HashSet<string>(allCwds, StringComparer.OrdinalIgnoreCase);
             _workOrder = fresh.Concat(_workOrder.Where(cwd => alive.Contains(cwd))).ToList();
         }
@@ -805,7 +824,7 @@ public partial class MainWindow : Window
 
     private string Signature()
     {
-        var parts = new List<string> { Filter.Text, _activeCwd ?? "", _activeKey ?? "", _activeFile ?? "", _showArchived ? $"arch:{_archivedLimit}" : "arch:0" };
+        var parts = new List<string> { Filter.Text, _activeCwd ?? "", _activeKey ?? "", _activeFile ?? "", _showArchived ? $"arch:{_archivedLimit}" : "arch:0", $"ws:{_workspaceLimit}" };
         parts.AddRange(_workOrder);
         parts.AddRange(_collapsed.OrderBy(item => item, StringComparer.OrdinalIgnoreCase));
         parts.AddRange(_workspaceLimits.OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase).Select(p => $"lim:{p.Key}:{p.Value}"));
@@ -839,8 +858,8 @@ public partial class MainWindow : Window
         WorkspaceSectionTitle.Text = _showArchived ? "已归档" : "工作区";
         ShowArchivedToggle.IsChecked = _showArchived;
 
-        var workspaces = new List<WorkspaceVm>();
-        var remainingArchived = 0;
+        var rows = new List<object>();
+        WorkspaceVm? firstWorkspace = null;
 
         if (_showArchived)
         {
@@ -862,16 +881,15 @@ public partial class MainWindow : Window
             }
 
             matched.Sort((a, b) => b.Session.UpdatedAt.CompareTo(a.Session.UpdatedAt));
-            remainingArchived = Math.Max(0, matched.Count - _archivedLimit);
+            var remainingArchived = Math.Max(0, matched.Count - _archivedLimit);
             var page = matched.Take(_archivedLimit).ToList();
 
             foreach (var group in page.GroupBy(x => x.Workspace.Cwd, StringComparer.OrdinalIgnoreCase))
             {
                 var ws = group.First().Workspace;
-                var sessions = group.Select(x => ToVm(x.Session, displayIds)).ToList();
                 var runCount = group.Count(x => Terminal.IsWorking(x.Session.File));
                 var openCount = group.Count(x => Terminal.IsOpen(x.Session.File) || Terminal.IsStarting(x.Session.File) || Terminal.HasExternalLive(x.Session.File));
-                workspaces.Add(new WorkspaceVm
+                rows.Add(new WorkspaceVm
                 {
                     Cwd = ws.Cwd,
                     Name = ws.Name,
@@ -883,7 +901,16 @@ public partial class MainWindow : Window
                     },
                     Active = false,
                     Expanded = true,
-                    Sessions = sessions,
+                });
+                rows.AddRange(group.Select(x => ToVm(x.Session, displayIds)));
+            }
+
+            if (remainingArchived > 0)
+            {
+                rows.Add(new ListMoreVm
+                {
+                    Kind = ListMoreKind.Archived,
+                    Text = $"加载更多已归档（已显示 {page.Count} / {page.Count + remainingArchived}）",
                 });
             }
         }
@@ -907,7 +934,9 @@ public partial class MainWindow : Window
                     }
                 }
             }
-            var searchBudget = query.Length > 0 ? MaxSearchResults : int.MaxValue;
+            // 第一遍只做轻量筛选，再决定本页显示哪些工作区，避免为看不见的工作区生成会话行。
+            var candidates = new List<(WorkspaceItem Workspace, bool WsMatch, List<SessionItem> ViewSessions,
+                List<SessionItem> Matched, List<SessionVm> Pendings, bool Pinned, DateTime LastActive)>();
             foreach (var workspace in orderedWorkspaces)
             {
                 var wsMatch = query.Length == 0
@@ -940,6 +969,30 @@ public partial class MainWindow : Window
 
                 if (matchedSessions.Count == 0 && wsPendings.Count == 0) continue;
 
+                var pinned = wsPendings.Count > 0
+                    || string.Equals(workspace.Cwd, _activeCwd, StringComparison.OrdinalIgnoreCase)
+                    || viewSessions.Any(s => Terminal.IsOpen(s.File) || Terminal.IsStarting(s.File) || Terminal.HasExternalLive(s.File)
+                        || string.Equals(s.File, _activeFile, StringComparison.OrdinalIgnoreCase));
+                var lastActive = viewSessions.Count > 0 ? viewSessions.Max(s => s.UpdatedAt) : DateTime.MaxValue;
+                candidates.Add((workspace, wsMatch, viewSessions, matchedSessions, wsPendings, pinned, lastActive));
+            }
+
+            // 工作区默认只显示最近活跃的前 N 个（开着终端、正在启动或当前选中的始终保留），
+            // 显示顺序仍沿用用户拖拽排序；其余通过列表底部「显示更多工作区」分批展开。
+            var pinnedCount = candidates.Count(c => c.Pinned);
+            var visible = candidates
+                .OrderByDescending(c => c.Pinned)
+                .ThenByDescending(c => c.LastActive)
+                .Take(Math.Max(_workspaceLimit, pinnedCount))
+                .Select(c => c.Workspace.Cwd)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var hiddenWorkspaces = candidates.Count - visible.Count;
+
+            var searchBudget = query.Length > 0 ? MaxSearchResults : int.MaxValue;
+            foreach (var (workspace, wsMatch, viewSessions, matchedSessions, wsPendings, _, _) in candidates)
+            {
+                if (!visible.Contains(workspace.Cwd)) continue;
+
                 var expanded = query.Length > 0 || !_collapsed.Contains(workspace.Cwd);
                 var wsLimit = _workspaceLimits.GetValueOrDefault(workspace.Cwd, DefaultSessionsPerWorkspace);
                 var effectiveLimit = query.Length > 0 ? Math.Min(searchBudget, wsLimit) : wsLimit;
@@ -967,7 +1020,7 @@ public partial class MainWindow : Window
                 var runCount = viewSessions.Count(s => Terminal.IsWorking(s.File))
                                + pendings.Count(p => string.Equals(p.Cwd, workspace.Cwd, StringComparison.OrdinalIgnoreCase) && Terminal.IsWorking(p.Key));
                 var openCount = viewSessions.Count(s => Terminal.IsOpen(s.File) || Terminal.IsStarting(s.File) || Terminal.HasExternalLive(s.File)) + wsPendings.Count;
-                workspaces.Add(new WorkspaceVm
+                var header = new WorkspaceVm
                 {
                     Cwd = workspace.Cwd,
                     Name = workspace.Name,
@@ -979,30 +1032,55 @@ public partial class MainWindow : Window
                     },
                     Active = string.Equals(workspace.Cwd, _activeCwd, StringComparison.OrdinalIgnoreCase) && (!expanded || !hasActiveChild),
                     Expanded = expanded,
-                    RemainingCount = remaining,
-                    Sessions = sessions,
+                };
+                rows.Add(header);
+                firstWorkspace ??= header;
+                rows.AddRange(sessions);
+                if (remaining > 0)
+                {
+                    rows.Add(new SessionsMoreVm { Cwd = workspace.Cwd, Text = $"展开更多历史会话（还有 {remaining} 条）" });
+                }
+            }
+
+            if (hiddenWorkspaces > 0)
+            {
+                rows.Add(new ListMoreVm
+                {
+                    Kind = ListMoreKind.Workspaces,
+                    Text = $"显示更多工作区（还有 {hiddenWorkspaces} 个）",
                 });
             }
         }
 
-        if (!_showArchived && _activeCwd is null && _activeKey is null && workspaces.Count > 0)
+        if (!_showArchived && _activeCwd is null && _activeKey is null && firstWorkspace is not null)
         {
-            workspaces[0].Active = true;
-            _activeCwd = workspaces[0].Cwd;
+            firstWorkspace.Active = true;
+            _activeCwd = firstWorkspace.Cwd;
         }
 
-        ArchivedEmptyHint.Visibility = _showArchived && workspaces.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        if (_showArchived && remainingArchived > 0)
+        ArchivedEmptyHint.Visibility = _showArchived && rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        var scroll = ListScroll;
+        var offset = scroll?.VerticalOffset ?? 0;
+        WorkspaceList.ItemsSource = rows;
+        if (offset > 0) scroll!.ScrollToVerticalOffset(offset);
+
+        // Render 自身会改 _activeCwd / _collapsed，这里同步签名，避免下一轮轮询把同一份列表再完整重画一遍。
+        _signature = Signature();
+        LogSlowLayout(rows.Count);
+    }
+
+    private ScrollViewer? ListScroll => WorkspaceList.Template?.FindName("ListScroll", WorkspaceList) as ScrollViewer;
+
+    /// 在 ContextIdle 记录侧栏重画后的布局与绘制耗时，超过 1 秒写入 log.txt，便于发现列表过大导致的卡顿。
+    private void LogSlowLayout(int rowCount)
+    {
+        var clock = Stopwatch.StartNew();
+        Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, () =>
         {
-            var shown = Math.Min(_archivedLimit, archivedTotal);
-            LoadMoreArchivedButton.Content = $"加载更多已归档（已显示 {shown} / {shown + remainingArchived}）";
-            LoadMoreArchivedButton.Visibility = Visibility.Visible;
-        }
-        else
-        {
-            LoadMoreArchivedButton.Visibility = Visibility.Collapsed;
-        }
-        WorkspaceList.ItemsSource = workspaces;
+            if (clock.ElapsedMilliseconds >= 1000)
+                TerminalWindow.Log($"侧栏布局耗时 {clock.ElapsedMilliseconds} ms（{rowCount} 行）");
+        });
     }
 
     private int SessionRank(SessionItem session)
@@ -1225,6 +1303,7 @@ public partial class MainWindow : Window
     {
         UpdatePlaceholder();
         _archivedLimit = 50;
+        _workspaceLimit = DefaultWorkspaceCount;
         RenderCurrent();
     }
 
@@ -1289,7 +1368,7 @@ public partial class MainWindow : Window
         var key = Terminal.OpenUpdate(home);
         if (key.Length == 0) return;
         SelectTemporaryTerminal(key, home, "Pi 更新");
-        ListScroll.ScrollToTop();
+        ListScroll?.ScrollToTop();
     }
 
     private void OnImportConfig(object sender, RoutedEventArgs e)
@@ -1423,7 +1502,7 @@ public partial class MainWindow : Window
         var key = Terminal.OpenShell(cwd);
         if (key.Length == 0) return;
         SelectTemporaryTerminal(key, cwd, "终端");
-        ListScroll.ScrollToTop();
+        ListScroll?.ScrollToTop();
     }
 
     private void SelectTemporaryTerminal(string key, string cwd, string title)
@@ -1450,12 +1529,15 @@ public partial class MainWindow : Window
         _showArchived = ShowArchivedToggle.IsChecked == true;
         _archivedLimit = 50;
         RenderCurrent();
-        ListScroll.ScrollToTop();
+        ListScroll?.ScrollToTop();
     }
 
-    private void OnLoadMoreArchived(object sender, RoutedEventArgs e)
+    private void OnListLoadMore(object sender, RoutedEventArgs e)
     {
-        _archivedLimit += 100;
+        if (sender is not FrameworkElement { DataContext: ListMoreVm more }) return;
+        e.Handled = true;
+        if (more.Kind == ListMoreKind.Archived) _archivedLimit += 100;
+        else _workspaceLimit += WorkspacePageSize;
         RenderCurrent();
     }
 
@@ -1743,10 +1825,10 @@ public partial class MainWindow : Window
 
     private void OnWorkspaceLoadMore(object sender, RoutedEventArgs e)
     {
-        if (sender is not FrameworkElement { DataContext: WorkspaceVm workspace }) return;
+        if (sender is not FrameworkElement { DataContext: SessionsMoreVm more }) return;
         e.Handled = true;
-        var current = _workspaceLimits.GetValueOrDefault(workspace.Cwd, DefaultSessionsPerWorkspace);
-        _workspaceLimits[workspace.Cwd] = current + 40;
+        var current = _workspaceLimits.GetValueOrDefault(more.Cwd, DefaultSessionsPerWorkspace);
+        _workspaceLimits[more.Cwd] = current + 40;
         RenderCurrent();
     }
 
