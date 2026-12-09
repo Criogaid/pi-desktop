@@ -106,6 +106,9 @@
       <MenuItem Tag="Delete" Header="永久删除工作区的全部会话…" Click="OnWorkspaceMenuDelete" />
     </ContextMenu>
 
+    <!-- 12px 数字的字形落在行框偏下的位置，比旁边的状态圆点低约 1px，上移后与圆点同心。 -->
+    <TranslateTransform x:Key="CountNudge" Y="-1" />
+
     <DataTemplate DataType="{x:Type local:WorkspaceRowVm}">
       <Border BorderThickness="0" AllowDrop="True" DataContextChanged="OnWorkspaceRowChanged"
               DragOver="OnWorkspaceDragOver" DragLeave="OnWorkspaceDragLeave" Drop="OnWorkspaceDrop">
@@ -134,12 +137,12 @@
               <StackPanel x:Name="RunCounts" Orientation="Horizontal" Visibility="Collapsed">
                 <Ellipse Width="6" Height="6" Fill="{StaticResource Accent}" VerticalAlignment="Center" Margin="0,0,4,0" />
                 <TextBlock Text="{Binding Counts.Run}" Foreground="{StaticResource Accent}"
-                           Typography.NumeralAlignment="Tabular" />
+                           Typography.NumeralAlignment="Tabular" RenderTransform="{StaticResource CountNudge}" />
               </StackPanel>
               <StackPanel x:Name="IdleCounts" Orientation="Horizontal" Visibility="Collapsed">
                 <Ellipse Width="6" Height="6" Fill="{StaticResource OkBright}" VerticalAlignment="Center" Margin="0,0,4,0" />
                 <TextBlock Text="{Binding Counts.Idle}" Foreground="{StaticResource Muted}"
-                           Typography.NumeralAlignment="Tabular" />
+                           Typography.NumeralAlignment="Tabular" RenderTransform="{StaticResource CountNudge}" />
               </StackPanel>
             </StackPanel>
             <!-- 悬停按钮浮在名称末尾之上，不占列宽：常驻占位会让名称平白少一截。底色跟随行背景，盖住下面的文字。 -->
