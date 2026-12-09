@@ -11,11 +11,13 @@ public partial class BatchSessionDialog : Window
     private readonly List<WorkspaceItem> _workspaces;
     private readonly ISet<string> _openFiles;
     private List<SessionItem> _targets = new();
+    private List<Sessions.DeleteCandidate> _candidates = new();
     private long _totalBytes;
 
     public bool IsPermanentDelete => ActionDeleteRadio.IsChecked == true;
     public int SelectedDays { get; private set; } = 14;
     public IReadOnlyList<SessionItem> SelectedTargets => _targets;
+    public IReadOnlyList<Sessions.DeleteCandidate> SelectedCandidates => _candidates;
 
     public BatchSessionDialog(List<WorkspaceItem> workspaces, ISet<string> openFiles)
     {
@@ -91,6 +93,7 @@ public partial class BatchSessionDialog : Window
         _targets = Sessions.SelectBatchTargets(_workspaces, days.Value, deleteMode, onlyArchived, _openFiles);
 
         long totalBytes = 0;
+        var candidates = new List<Sessions.DeleteCandidate>();
         if (deleteMode)
         {
             foreach (var item in _targets)
@@ -98,13 +101,18 @@ public partial class BatchSessionDialog : Window
                 try
                 {
                     var info = new FileInfo(item.File);
-                    if (info.Exists) totalBytes += info.Length;
+                    if (info.Exists)
+                    {
+                        totalBytes += info.Length;
+                        candidates.Add(new Sessions.DeleteCandidate(item.File, info.Length, info.LastWriteTimeUtc));
+                    }
                 }
                 catch
                 {
                 }
             }
         }
+        _candidates = candidates;
         _totalBytes = totalBytes;
 
         if (_targets.Count == 0)

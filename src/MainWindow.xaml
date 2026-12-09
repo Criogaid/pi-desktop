@@ -95,8 +95,93 @@
       <MenuItem Header="永久删除会话…" Click="OnSessionMenuDelete" />
     </ContextMenu>
 
-    <DataTemplate x:Key="SessionRowTemplate">
-      <Border x:Name="SessionRow" Height="35" Margin="0,0,0,1" CornerRadius="6" Background="Transparent"
+    <DataTemplate DataType="{x:Type local:WorkspaceRowVm}">
+      <Border BorderThickness="0" AllowDrop="True"
+              DragOver="OnWorkspaceDragOver" DragLeave="OnWorkspaceDragLeave" Drop="OnWorkspaceDrop">
+        <Border x:Name="WsRow" Height="35" Margin="0,5,0,1" CornerRadius="6" Background="Transparent"
+                Cursor="Hand" ToolTip="{Binding Cwd}"
+                PreviewMouseLeftButtonDown="OnWorkspaceMouseDown" MouseMove="OnWorkspaceMouseMove"
+                MouseLeftButtonUp="OnWorkspaceClick">
+          <Grid Margin="8,0,5,0">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="14" />
+              <ColumnDefinition Width="19" />
+              <ColumnDefinition Width="*" />
+              <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <Path Style="{StaticResource IconStroke}" Width="10" Height="10" Data="{Binding ChevronGeometry}"
+                  Stroke="{StaticResource Faint}" VerticalAlignment="Center" HorizontalAlignment="Left" />
+            <Path Grid.Column="1" Style="{StaticResource IconStroke}" Width="14" Height="14"
+                  Data="{StaticResource FolderIcon}" VerticalAlignment="Center" HorizontalAlignment="Left" />
+            <TextBlock x:Name="WorkspaceCaption" Grid.Column="2" Text="{Binding Name}"
+                       FontSize="15.5" Foreground="{StaticResource Muted}" VerticalAlignment="Center"
+                       Margin="0,0,5,0" TextTrimming="CharacterEllipsis" />
+            <Grid Grid.Column="3" VerticalAlignment="Center">
+              <StackPanel x:Name="WorkspaceCounts" Orientation="Horizontal" HorizontalAlignment="Right"
+                          VerticalAlignment="Center" Margin="0,0,3,0" IsHitTestVisible="False"
+                          TextElement.FontSize="14">
+                <TextBlock Text="{Binding Counts.Run}" Foreground="{StaticResource Muted}"
+                           Typography.NumeralAlignment="Tabular" />
+                <TextBlock Text="/" Foreground="{StaticResource Faint}" Margin="2,0" />
+                <TextBlock Text="{Binding Counts.Open}" Foreground="{StaticResource Muted}"
+                           Typography.NumeralAlignment="Tabular" />
+              </StackPanel>
+              <StackPanel x:Name="WorkspaceActions" Orientation="Horizontal" HorizontalAlignment="Right"
+                          Opacity="0" IsHitTestVisible="False">
+                <Button Style="{StaticResource RowAction}" Content="{StaticResource ShellIcon}"
+                        ToolTip="在此工作区打开普通终端" Click="OnWorkspaceShell" />
+                <Button Style="{StaticResource RowAction}" Content="{StaticResource PlusIcon}"
+                        ToolTip="在此工作区新建会话" Click="OnWorkspaceNew" />
+              </StackPanel>
+            </Grid>
+          </Grid>
+        </Border>
+      </Border>
+      <DataTemplate.Triggers>
+        <Trigger SourceName="WsRow" Property="IsMouseOver" Value="True">
+          <Setter TargetName="WsRow" Property="Background" Value="{StaticResource Layer}" />
+          <Setter TargetName="WorkspaceCaption" Property="Foreground" Value="{StaticResource Text}" />
+          <Setter TargetName="WorkspaceCounts" Property="Opacity" Value="0" />
+          <Setter TargetName="WorkspaceActions" Property="Opacity" Value="1" />
+          <Setter TargetName="WorkspaceActions" Property="IsHitTestVisible" Value="True" />
+        </Trigger>
+        <Trigger SourceName="WsRow" Property="IsKeyboardFocusWithin" Value="True">
+          <Setter TargetName="WorkspaceCounts" Property="Opacity" Value="0" />
+          <Setter TargetName="WorkspaceActions" Property="Opacity" Value="1" />
+        </Trigger>
+        <DataTrigger Binding="{Binding Active}" Value="True">
+          <Setter TargetName="WsRow" Property="Background" Value="{StaticResource Sel}" />
+          <Setter TargetName="WorkspaceCaption" Property="Foreground" Value="{StaticResource Text}" />
+        </DataTrigger>
+      </DataTemplate.Triggers>
+    </DataTemplate>
+
+    <DataTemplate DataType="{x:Type local:LoadMoreRowVm}">
+      <Button Content="{Binding Label}" Margin="{Binding RowMargin}" Height="{Binding RowHeight}"
+              HorizontalContentAlignment="{Binding TextAlign}" Padding="8,0" FontSize="{Binding TextSize}"
+              Background="{Binding ButtonBg}" Foreground="{StaticResource Muted}"
+              BorderBrush="{Binding ButtonBorder}" BorderThickness="{Binding ButtonBorderThickness}"
+              Cursor="Hand" Click="OnLoadMoreRowClick">
+        <Button.Template>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Chrome" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                    CornerRadius="6" Padding="{TemplateBinding Padding}">
+              <ContentPresenter VerticalAlignment="Center" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" />
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Chrome" Property="Background" Value="{StaticResource Layer}" />
+                <Setter Property="Foreground" Value="{StaticResource Accent}" />
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Button.Template>
+      </Button>
+    </DataTemplate>
+
+    <DataTemplate DataType="{x:Type local:SessionVm}">
+      <Border x:Name="SessionRow" Height="35" Margin="{Binding RowMargin}" CornerRadius="6" Background="Transparent"
               BorderBrush="Transparent" BorderThickness="1"
               ContextMenu="{StaticResource SessionContextMenu}"
               Cursor="Hand" MouseLeftButtonUp="OnSessionClick" ToolTip="{Binding TooltipText}"
@@ -350,7 +435,6 @@
           </Grid>
         </Border>
 
-        <!-- 终端区与分区标题固定在顶部；工作区与会话展平成一个虚拟化列表，只实例化可见行（上千会话时避免布局与 UI Automation 全量遍历卡死 UI 线程）。 -->
         <StackPanel DockPanel.Dock="Top">
           <Grid Height="28" Margin="8,2,8,0">
             <TextBlock Text="终端" Style="{StaticResource SectionTitle}" />
@@ -359,13 +443,14 @@
           </Grid>
           <TextBlock x:Name="UpdateNotice" Margin="14,0,10,4" TextWrapping="Wrap"
                      Foreground="{StaticResource Muted}" Visibility="Collapsed" />
-          <ScrollViewer MaxHeight="220" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+          <ScrollViewer MaxHeight="160" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
             <ScrollViewer.Resources>
               <Style TargetType="ScrollBar" BasedOn="{StaticResource SideScrollBar}" />
             </ScrollViewer.Resources>
-            <ItemsControl x:Name="TerminalList" Margin="6,0,6,4" ItemTemplate="{StaticResource SessionRowTemplate}" />
+            <ItemsControl x:Name="TerminalList" Margin="6,0,6,4" />
           </ScrollViewer>
-          <Grid Height="28" Margin="8,6,8,0">
+
+          <Grid Height="28" Margin="8,4,8,2">
             <TextBlock x:Name="WorkspaceSectionTitle" Text="工作区" Style="{StaticResource SectionTitle}" />
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
               <ToggleButton x:Name="ShowArchivedToggle" Style="{StaticResource ArchiveToggleButton}"
@@ -385,134 +470,33 @@
                      Foreground="{StaticResource Faint}" Visibility="Collapsed" />
         </StackPanel>
 
-        <ItemsControl x:Name="WorkspaceList" Focusable="False"
-                      VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling"
-                      VirtualizingPanel.ScrollUnit="Pixel" ScrollViewer.CanContentScroll="True">
-          <ItemsControl.Template>
-            <ControlTemplate TargetType="ItemsControl">
-              <ScrollViewer x:Name="ListScroll" Focusable="False" Padding="6,0,6,8" CanContentScroll="True"
-                            VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                <ScrollViewer.Resources>
-                  <Style TargetType="ScrollBar" BasedOn="{StaticResource SideScrollBar}" />
-                </ScrollViewer.Resources>
-                <ItemsPresenter />
-              </ScrollViewer>
-            </ControlTemplate>
-          </ItemsControl.Template>
-          <ItemsControl.ItemsPanel>
+        <local:VirtualizedSidebarList x:Name="WorkspaceList" Margin="6,0,6,8"
+                                      ScrollViewer.CanContentScroll="True"
+                                      ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                      ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                      VirtualizingPanel.IsVirtualizing="True"
+                                      VirtualizingPanel.VirtualizationMode="Recycling"
+                                      VirtualizingPanel.ScrollUnit="Pixel"
+                                      VirtualizingPanel.CacheLength="1,1"
+                                      VirtualizingPanel.CacheLengthUnit="Page">
+          <local:VirtualizedSidebarList.Resources>
+            <Style TargetType="ScrollBar" BasedOn="{StaticResource SideScrollBar}" />
+          </local:VirtualizedSidebarList.Resources>
+          <local:VirtualizedSidebarList.ItemsPanel>
             <ItemsPanelTemplate>
               <VirtualizingStackPanel />
             </ItemsPanelTemplate>
-          </ItemsControl.ItemsPanel>
-          <ItemsControl.Resources>
-            <DataTemplate DataType="{x:Type local:WorkspaceVm}">
-              <Border BorderThickness="0" AllowDrop="True"
-                      DragOver="OnWorkspaceDragOver" DragLeave="OnWorkspaceDragLeave" Drop="OnWorkspaceDrop">
-                <Border x:Name="WsRow" Height="35" Margin="0,5,0,1" CornerRadius="6" Background="Transparent"
-                        Cursor="Hand" ToolTip="{Binding Cwd}"
-                        PreviewMouseLeftButtonDown="OnWorkspaceMouseDown" MouseMove="OnWorkspaceMouseMove"
-                        MouseLeftButtonUp="OnWorkspaceClick">
-                  <Grid Margin="8,0,5,0">
-                    <Grid.ColumnDefinitions>
-                      <ColumnDefinition Width="14" />
-                      <ColumnDefinition Width="19" />
-                      <ColumnDefinition Width="*" />
-                      <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <Path Style="{StaticResource IconStroke}" Width="10" Height="10" Data="{Binding ChevronGeometry}"
-                          Stroke="{StaticResource Faint}" VerticalAlignment="Center" HorizontalAlignment="Left" />
-                    <Path Grid.Column="1" Style="{StaticResource IconStroke}" Width="14" Height="14"
-                          Data="{StaticResource FolderIcon}" VerticalAlignment="Center" HorizontalAlignment="Left" />
-                    <TextBlock x:Name="WorkspaceCaption" Grid.Column="2" Text="{Binding Name}"
-                               FontSize="15.5" Foreground="{StaticResource Muted}" VerticalAlignment="Center"
-                               Margin="0,0,5,0" TextTrimming="CharacterEllipsis" />
-                    <Grid Grid.Column="3" VerticalAlignment="Center">
-                      <StackPanel x:Name="WorkspaceCounts" Orientation="Horizontal" HorizontalAlignment="Right"
-                                  VerticalAlignment="Center" Margin="0,0,3,0" IsHitTestVisible="False"
-                                  TextElement.FontSize="14">
-                        <TextBlock Text="{Binding Counts.Run}" Foreground="{StaticResource Muted}"
-                                   Typography.NumeralAlignment="Tabular" />
-                        <TextBlock Text="/" Foreground="{StaticResource Faint}" Margin="2,0" />
-                        <TextBlock Text="{Binding Counts.Open}" Foreground="{StaticResource Muted}"
-                                   Typography.NumeralAlignment="Tabular" />
-                      </StackPanel>
-                      <StackPanel x:Name="WorkspaceActions" Orientation="Horizontal" HorizontalAlignment="Right"
-                                  Opacity="0" IsHitTestVisible="False">
-                        <Button Style="{StaticResource RowAction}" Content="{StaticResource ShellIcon}"
-                                ToolTip="在此工作区打开普通终端" Click="OnWorkspaceShell" />
-                        <Button Style="{StaticResource RowAction}" Content="{StaticResource PlusIcon}"
-                                ToolTip="在此工作区新建会话" Click="OnWorkspaceNew" />
-                      </StackPanel>
-                    </Grid>
-                  </Grid>
-                </Border>
-              </Border>
-              <DataTemplate.Triggers>
-                <Trigger SourceName="WsRow" Property="IsMouseOver" Value="True">
-                  <Setter TargetName="WsRow" Property="Background" Value="{StaticResource Layer}" />
-                  <Setter TargetName="WorkspaceCaption" Property="Foreground" Value="{StaticResource Text}" />
-                  <Setter TargetName="WorkspaceCounts" Property="Opacity" Value="0" />
-                  <Setter TargetName="WorkspaceActions" Property="Opacity" Value="1" />
-                  <Setter TargetName="WorkspaceActions" Property="IsHitTestVisible" Value="True" />
-                </Trigger>
-                <Trigger SourceName="WsRow" Property="IsKeyboardFocusWithin" Value="True">
-                  <Setter TargetName="WorkspaceCounts" Property="Opacity" Value="0" />
-                  <Setter TargetName="WorkspaceActions" Property="Opacity" Value="1" />
-                </Trigger>
-                <DataTrigger Binding="{Binding Active}" Value="True">
-                  <Setter TargetName="WsRow" Property="Background" Value="{StaticResource Sel}" />
-                  <Setter TargetName="WorkspaceCaption" Property="Foreground" Value="{StaticResource Text}" />
-                </DataTrigger>
-              </DataTemplate.Triggers>
-            </DataTemplate>
-            <DataTemplate DataType="{x:Type local:SessionVm}">
-              <ContentControl Margin="8,0,0,0" Focusable="False" Content="{Binding}"
-                              ContentTemplate="{StaticResource SessionRowTemplate}" />
-            </DataTemplate>
-            <DataTemplate DataType="{x:Type local:SessionsMoreVm}">
-              <Button Content="{Binding Text}" Margin="16,2,6,4" Height="26"
-                      HorizontalContentAlignment="Left" Padding="8,0" FontSize="12.5"
-                      Background="Transparent" Foreground="{StaticResource Muted}"
-                      BorderThickness="0" Cursor="Hand" Click="OnWorkspaceLoadMore">
-                <Button.Template>
-                  <ControlTemplate TargetType="Button">
-                    <Border x:Name="Chrome" Background="{TemplateBinding Background}" CornerRadius="5" Padding="{TemplateBinding Padding}">
-                      <ContentPresenter VerticalAlignment="Center" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" />
-                    </Border>
-                    <ControlTemplate.Triggers>
-                      <Trigger Property="IsMouseOver" Value="True">
-                        <Setter TargetName="Chrome" Property="Background" Value="{StaticResource Layer}" />
-                        <Setter Property="Foreground" Value="{StaticResource Accent}" />
-                      </Trigger>
-                    </ControlTemplate.Triggers>
-                  </ControlTemplate>
-                </Button.Template>
-              </Button>
-            </DataTemplate>
-            <DataTemplate DataType="{x:Type local:ListMoreVm}">
-              <Button Content="{Binding Text}" Margin="4,6,4,4" Height="30"
-                      Background="{StaticResource Layer}" Foreground="{StaticResource Muted}" FontSize="13.5"
-                      BorderBrush="{StaticResource BorderStrong}" BorderThickness="1" Cursor="Hand"
-                      Click="OnListLoadMore">
-                <Button.Template>
-                  <ControlTemplate TargetType="Button">
-                    <Border x:Name="Chrome" Background="{TemplateBinding Background}"
-                            BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
-                            CornerRadius="6">
-                      <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
-                    </Border>
-                    <ControlTemplate.Triggers>
-                      <Trigger Property="IsMouseOver" Value="True">
-                        <Setter TargetName="Chrome" Property="Background" Value="{StaticResource LayerPressed}" />
-                        <Setter Property="Foreground" Value="{StaticResource Text}" />
-                      </Trigger>
-                    </ControlTemplate.Triggers>
-                  </ControlTemplate>
-                </Button.Template>
-              </Button>
-            </DataTemplate>
-          </ItemsControl.Resources>
-        </ItemsControl>
+          </local:VirtualizedSidebarList.ItemsPanel>
+          <local:VirtualizedSidebarList.Template>
+            <ControlTemplate TargetType="ItemsControl">
+              <ScrollViewer x:Name="PART_ScrollViewer" Focusable="False" Padding="0,0,0,6"
+                            VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                            CanContentScroll="True">
+                <ItemsPresenter SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}" />
+              </ScrollViewer>
+            </ControlTemplate>
+          </local:VirtualizedSidebarList.Template>
+        </local:VirtualizedSidebarList>
       </DockPanel>
 
       <GridSplitter x:Name="Splitter" Grid.Column="1" Style="{StaticResource SideSplitter}"

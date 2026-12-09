@@ -76,12 +76,17 @@ public static class Sessions
         var byDir = new Dictionary<string, WorkspaceItem>(StringComparer.OrdinalIgnoreCase);
         if (!Directory.Exists(Root)) return new List<WorkspaceItem>();
 
-        foreach (var dir in Directory.EnumerateDirectories(Root))
+        // 根目录枚举失败时抛出，让调用方保留上次完整快照而非误清空侧栏。
+        var dirs = Directory.EnumerateDirectories(Root).ToList();
+
+        var seenFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var scannedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var dir in dirs)
         {
-            IEnumerable<string> files;
+            List<string> files;
             try
             {
-                files = Directory.EnumerateFiles(dir, "*.jsonl");
+                files = Directory.EnumerateFiles(dir, "*.jsonl").ToList();
             }
             catch (IOException)
             {
@@ -91,9 +96,11 @@ public static class Sessions
             {
                 continue;
             }
+            scannedDirs.Add(Path.GetFullPath(dir));
 
             foreach (var file in files)
             {
+                seenFiles.Add(file);
                 SessionItem? item;
                 try
                 {
@@ -119,6 +126,7 @@ public static class Sessions
             }
         }
 
+        PruneDeletedEntries(seenFiles, scannedDirs);
         FlushNames();
         FlushArchived();
         FlushIndex();
@@ -128,7 +136,13 @@ public static class Sessions
         {
             workspace.Sessions.Sort((a, b) => b.UpdatedAt.CompareTo(a.UpdatedAt));
         }
-        list.Sort((a, b) => string.Compare(a.Cwd, b.Cwd, StringComparison.OrdinalIgnoreCase));
+        list.Sort((a, b) =>
+        {
+            var latestA = a.Sessions.Count > 0 ? a.Sessions[0].UpdatedAt : DateTime.MinValue;
+            var latestB = b.Sessions.Count > 0 ? b.Sessions[0].UpdatedAt : DateTime.MinValue;
+            var cmp = latestB.CompareTo(latestA);
+            return cmp != 0 ? cmp : string.Compare(a.Cwd, b.Cwd, StringComparison.OrdinalIgnoreCase);
+        });
         return list;
     }
 
@@ -136,6 +150,11 @@ public static class Sessions
     {
         if (string.IsNullOrEmpty(file)) return false;
         lock (ArchivedSync) return Archived.ContainsKey(file);
+    }
+
+    public static HashSet<string> SnapshotArchived()
+    {
+        lock (ArchivedSync) return new HashSet<string>(Archived.Keys, StringComparer.OrdinalIgnoreCase);
     }
 
     public static void SetArchived(string file, bool archived, DateTime? sessionUpdatedAt = null)
@@ -216,23 +235,54 @@ public static class Sessions
         }
     }
 
-    public static (int Deleted, int Failed) DeleteManyPermanently(IEnumerable<SessionItem> targets)
+    public static SessionItem? DescribeSingle(string file)
     {
         lock (Sync)
         {
+            try { return Describe(file); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return null; }
+        }
+    }
+
+    public sealed record DeleteCandidate(string File, long ExpectedLength, DateTime ExpectedMtimeUtc);
+
+    public static (List<string> Removed, int Deleted, int Skipped, int Failed) DeleteManyPermanently(IEnumerable<DeleteCandidate> targets)
+    {
+        lock (Sync)
+        {
+            var removed = new List<string>();
             var deleted = 0;
+            var skipped = 0;
             var failed = 0;
-            foreach (var session in targets)
+            foreach (var candidate in targets)
             {
                 try
                 {
-                    if (File.Exists(session.File)) File.Delete(session.File);
-                    if (Cache.Remove(session.File)) _indexDirty = true;
+                    var fi = new FileInfo(candidate.File);
+                    if (!fi.Exists)
+                    {
+                        if (Cache.Remove(candidate.File)) _indexDirty = true;
+                        lock (ArchivedSync)
+                        {
+                            if (Archived.Remove(candidate.File)) _archivedDirty = true;
+                        }
+                        if (Names.Remove(candidate.File)) _namesDirty = true;
+                        removed.Add(candidate.File);
+                        continue;
+                    }
+                    if (fi.Length != candidate.ExpectedLength || fi.LastWriteTimeUtc != candidate.ExpectedMtimeUtc)
+                    {
+                        skipped += 1;
+                        continue;
+                    }
+                    File.Delete(candidate.File);
+                    if (Cache.Remove(candidate.File)) _indexDirty = true;
                     lock (ArchivedSync)
                     {
-                        if (Archived.Remove(session.File)) _archivedDirty = true;
+                        if (Archived.Remove(candidate.File)) _archivedDirty = true;
                     }
-                    if (Names.Remove(session.File)) _namesDirty = true;
+                    if (Names.Remove(candidate.File)) _namesDirty = true;
+                    removed.Add(candidate.File);
                     deleted += 1;
                 }
                 catch (Exception)
@@ -243,15 +293,16 @@ public static class Sessions
             FlushArchived();
             FlushNames();
             FlushIndex();
-            return (deleted, failed);
+            return (removed, deleted, skipped, failed);
         }
     }
 
-    public static bool DeletePermanently(string file)
+    public static bool DeletePermanently(string file, long? expectedLength = null, DateTime? expectedMtimeUtc = null)
     {
         lock (Sync)
         {
-            if (!File.Exists(file))
+            var fi = new FileInfo(file);
+            if (!fi.Exists)
             {
                 if (Cache.Remove(file)) _indexDirty = true;
                 lock (ArchivedSync)
@@ -261,6 +312,11 @@ public static class Sessions
                 FlushArchived();
                 FlushIndex();
                 return false;
+            }
+            if ((expectedLength is { } len && fi.Length != len)
+                || (expectedMtimeUtc is { } mtime && fi.LastWriteTimeUtc != mtime))
+            {
+                throw new IOException("会话文件在确认期间发生了变化，已中止删除。");
             }
             File.Delete(file);
             if (Cache.Remove(file)) _indexDirty = true;
@@ -306,7 +362,9 @@ public static class Sessions
                 {
                     using var doc = JsonDocument.Parse(trimmed);
                     var root = doc.RootElement;
-                    if (Text(root, "type") == "session" && Text(root, "cwd") is { Length: > 0 } cwd)
+                    if (root.ValueKind == JsonValueKind.Object
+                        && Text(root, "type") == "session"
+                        && Text(root, "cwd") is { Length: > 0 } cwd)
                         return cwd;
                 }
                 catch (JsonException)
@@ -320,8 +378,244 @@ public static class Sessions
         return null;
     }
 
+    public static bool HasValidSessionHeader(string file)
+    {
+        try
+        {
+            using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+            var firstLine = reader.ReadLine();
+            if (string.IsNullOrWhiteSpace(firstLine)) return false;
+            var trimmed = firstLine.Trim();
+            if (!trimmed.Contains("\"session\"", StringComparison.Ordinal)) return false;
+            using var doc = JsonDocument.Parse(trimmed);
+            var root = doc.RootElement;
+            return root.ValueKind == JsonValueKind.Object
+                && Text(root, "type") == "session"
+                && Text(root, "id") is { Length: > 0 };
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    private static string? ReadFirstParentId(string file)
+    {
+        try
+        {
+            using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+            var firstLine = reader.ReadLine();
+            if (string.IsNullOrWhiteSpace(firstLine)) return null;
+            using var doc = JsonDocument.Parse(firstLine.Trim());
+            return doc.RootElement.ValueKind == JsonValueKind.Object ? Text(doc.RootElement, "parentId") : null;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private static string? ReadLastEntryId(string file)
+    {
+        try
+        {
+            var info = new FileInfo(file);
+            if (!info.Exists || info.Length == 0) return null;
+            var len = (int)Math.Min(TailBytes, info.Length);
+            var start = info.Length - len;
+            var text = ReadRange(file, start, len);
+            var lines = text.Split('\n');
+            var minIndex = start > 0 ? 1 : 0;
+            for (var i = lines.Length - 1; i >= minIndex; i--)
+            {
+                var line = lines[i].Trim();
+                if (line.Length == 0) continue;
+                try
+                {
+                    using var doc = JsonDocument.Parse(line);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object && Text(doc.RootElement, "id") is { Length: > 0 } id)
+                        return id;
+                }
+                catch (JsonException)
+                {
+                }
+            }
+        }
+        catch (Exception)
+        {
+        }
+        return null;
+    }
+
+    /// 尝试把旧版物理移入 sessions-trash 的前半段与活目录里缺失文件头的后半段无损拼接。
+    /// 仅在活文件静默 >= 60 秒、无活终端引用且拼接前后长度与时间戳完全未变时才原子替换，避免覆盖刚落盘消息。
+    private static bool TryStitchSplitSession(string trashHeadFile, string activeTailFile, string trashRoot)
+    {
+        if (HasValidSessionHeader(activeTailFile) || !HasValidSessionHeader(trashHeadFile))
+            return false;
+
+        FileInfo tailInfo;
+        try
+        {
+            tailInfo = new FileInfo(activeTailFile);
+            if (!tailInfo.Exists) return false;
+            if (DateTime.UtcNow - tailInfo.LastWriteTimeUtc < TimeSpan.FromSeconds(60))
+                return false;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+
+        if (IsReferencedByLiveTermStatus(activeTailFile))
+            return false;
+
+        var headLastId = ReadLastEntryId(trashHeadFile);
+        var tailParentId = ReadFirstParentId(activeTailFile);
+        if (string.IsNullOrEmpty(headLastId) || !string.Equals(headLastId, tailParentId, StringComparison.Ordinal))
+            return false;
+
+        var origLen = tailInfo.Length;
+        var origTimeUtc = tailInfo.LastWriteTimeUtc;
+        var tmpPath = $"{activeTailFile}.{Environment.ProcessId}.stitch.tmp";
+        try
+        {
+            using (var output = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                byte lastByte = 0;
+                using (var head = new FileStream(trashHeadFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    if (head.Length > 0)
+                    {
+                        head.Seek(-1, SeekOrigin.End);
+                        lastByte = (byte)head.ReadByte();
+                        head.Seek(0, SeekOrigin.Begin);
+                    }
+                    head.CopyTo(output, 1024 * 1024);
+                }
+                if (lastByte != (byte)'\n') output.WriteByte((byte)'\n');
+                using (var tail = new FileStream(activeTailFile, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    tail.CopyTo(output, 1024 * 1024);
+                }
+            }
+
+            var recheck = new FileInfo(activeTailFile);
+            if (!recheck.Exists || recheck.Length != origLen || recheck.LastWriteTimeUtc != origTimeUtc)
+            {
+                try { File.Delete(tmpPath); } catch { }
+                return false;
+            }
+
+            File.SetLastWriteTimeUtc(tmpPath, origTimeUtc);
+            File.Move(tmpPath, activeTailFile, overwrite: true);
+            Cache.Remove(activeTailFile);
+            _indexDirty = true;
+
+            // 将已消费的旧前半段移入 .consumed 目录，防止用户以后永久删除该会话后重启又复活旧前半段。
+            try
+            {
+                var consumedDir = Path.Combine(trashRoot, ".consumed");
+                Directory.CreateDirectory(consumedDir);
+                var consumedDest = Path.Combine(consumedDir, $"{Path.GetFileName(Path.GetDirectoryName(trashHeadFile))}_{Path.GetFileName(trashHeadFile)}");
+                File.Move(trashHeadFile, consumedDest, overwrite: true);
+            }
+            catch (Exception)
+            {
+            }
+
+            TerminalWindow.Log($"自动拼接恢复断头会话：{activeTailFile}");
+            return true;
+        }
+        catch (Exception)
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            return false;
+        }
+    }
+
+    private static bool IsReferencedByLiveTermStatus(string sessionFile)
+    {
+        try
+        {
+            var termsDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PiDesk", "terms");
+            if (!Directory.Exists(termsDir)) return false;
+            var fullTarget = Path.GetFullPath(sessionFile);
+            foreach (var path in Directory.EnumerateFiles(termsDir, "*.wt.json"))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(File.ReadAllText(path));
+                    var root = doc.RootElement;
+                    if (root.ValueKind != JsonValueKind.Object) continue;
+                    if (root.TryGetProperty("alive", out var aliveEl) && aliveEl.ValueKind == JsonValueKind.False) continue;
+                    if (Text(root, "file") is not { Length: > 0 } filePath) continue;
+                    if (!string.Equals(Path.GetFullPath(filePath), fullTarget, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (root.TryGetProperty("pid", out var pidEl) && pidEl.ValueKind == JsonValueKind.Number && pidEl.TryGetInt32(out var pid) && pid > 0)
+                    {
+                        try
+                        {
+                            using var p = System.Diagnostics.Process.GetProcessById(pid);
+                            if (!p.HasExited && string.Equals(p.ProcessName, "node", StringComparison.OrdinalIgnoreCase))
+                                return true;
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+        catch
+        {
+        }
+        return false;
+    }
+
+    private static bool CanPrunePath(string path, HashSet<string> seenFiles, HashSet<string> scannedDirs)
+    {
+        if (seenFiles.Contains(path)) return false;
+        var parent = Path.GetDirectoryName(path);
+        if (string.IsNullOrEmpty(parent)) return false;
+        var fullParent = Path.GetFullPath(parent);
+        // 仅清理已完整扫描成功的目录内确认不存在的文件；未完整扫描或暂不可达的目录绝不误清用户归档和名称。
+        return scannedDirs.Contains(fullParent) && !File.Exists(path);
+    }
+
+    private static void PruneDeletedEntries(HashSet<string> seenFiles, HashSet<string> scannedDirs)
+    {
+        var staleCache = Cache.Keys.Where(k => CanPrunePath(k, seenFiles, scannedDirs)).ToList();
+        foreach (var k in staleCache)
+        {
+            Cache.Remove(k);
+            _indexDirty = true;
+        }
+
+        var staleNames = Names.Keys.Where(k => CanPrunePath(k, seenFiles, scannedDirs)).ToList();
+        foreach (var k in staleNames)
+        {
+            Names.Remove(k);
+            _namesDirty = true;
+        }
+
+        lock (ArchivedSync)
+        {
+            var staleArchived = Archived.Keys.Where(k => CanPrunePath(k, seenFiles, scannedDirs)).ToList();
+            foreach (var k in staleArchived)
+            {
+                Archived.Remove(k);
+                _archivedDirty = true;
+            }
+        }
+    }
+
     /// 把旧版物理归档到 sessions-trash 里的 .jsonl 迁回 sessions 目录并标记为软归档，
-    /// 已有同名活文件的不覆盖；迁移后清空空目录。
+    /// 若活文件缺少 session 头且与 trash 文件首尾衔接，自动无损拼接；已有完整活文件的不覆盖。
     private static void MigrateLegacyTrashOnce()
     {
         if (_legacyTrashMigrated) return;
@@ -336,6 +630,10 @@ public static class Sessions
         {
             foreach (var dir in Directory.EnumerateDirectories(trashRoot).OrderByDescending(d => d, StringComparer.OrdinalIgnoreCase))
             {
+                var dirName = Path.GetFileName(dir);
+                if (string.Equals(dirName, ".consumed", StringComparison.OrdinalIgnoreCase)
+                    || dirName.StartsWith("repaired-", StringComparison.OrdinalIgnoreCase))
+                    continue;
                 IEnumerable<string> files;
                 try
                 {
@@ -353,7 +651,13 @@ public static class Sessions
 
                     var targetDir = Path.Combine(Root, EncodeSessionDirName(cwd));
                     var dest = Path.Combine(targetDir, Path.GetFileName(file));
-                    if (File.Exists(dest)) continue;
+                    if (File.Exists(dest))
+                    {
+                        // 绝不在后台自动覆盖现有活文件（防止与正在追加写入的 Pi 产生 TOCTOU 丢失刚落盘消息）。
+                        if (!HasValidSessionHeader(dest))
+                            TerminalWindow.Log($"提示：活会话缺少 session 头，且 sessions-trash 中存在同名旧片段，请手动核对：{dest}");
+                        continue;
+                    }
 
                     try
                     {
@@ -424,7 +728,6 @@ public static class Sessions
     private static void FlushArchivedLocked()
     {
         if (!_archivedDirty) return;
-        _archivedDirty = false;
         try
         {
             var dir = Path.GetDirectoryName(ArchivedPath)!;
@@ -432,10 +735,11 @@ public static class Sessions
             var temp = $"{ArchivedPath}.{Environment.ProcessId}.tmp";
             File.WriteAllText(temp, JsonSerializer.Serialize(Archived));
             File.Move(temp, ArchivedPath, overwrite: true);
+            _archivedDirty = false;
         }
         catch (Exception)
         {
-            // 写失败不影响主列表
+            // 保留 _archivedDirty，让下次写入重试
         }
     }
 
@@ -553,7 +857,6 @@ public static class Sessions
     private static void FlushIndex()
     {
         if (!_indexDirty) return;
-        _indexDirty = false;
         try
         {
             var dir = Path.GetDirectoryName(IndexPath)!;
@@ -566,10 +869,11 @@ public static class Sessions
             var temp = $"{IndexPath}.{Environment.ProcessId}.tmp";
             File.WriteAllText(temp, JsonSerializer.Serialize(payload));
             File.Move(temp, IndexPath, overwrite: true);
+            _indexDirty = false;
         }
         catch (Exception)
         {
-            // 写失败仅影响下次冷启动速度
+            // 保留 _indexDirty，下次重试
         }
     }
 
@@ -605,15 +909,18 @@ public static class Sessions
     private static void FlushNames()
     {
         if (!_namesDirty) return;
-        _namesDirty = false;
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(NamesPath)!);
-            File.WriteAllText(NamesPath, JsonSerializer.Serialize(Names));
+            var dir = Path.GetDirectoryName(NamesPath)!;
+            Directory.CreateDirectory(dir);
+            var temp = $"{NamesPath}.{Environment.ProcessId}.tmp";
+            File.WriteAllText(temp, JsonSerializer.Serialize(Names));
+            File.Move(temp, NamesPath, overwrite: true);
+            _namesDirty = false;
         }
         catch (Exception)
         {
-            // 写不下只影响下次冷启动速度
+            // 保留 _namesDirty，下次重试
         }
     }
 
@@ -630,35 +937,39 @@ public static class Sessions
             }
             if (info.Length > cached.Length && !string.IsNullOrEmpty(cached.Item.Detail))
             {
-                var updatedCached = DescribeAppended(file, info, cached.Length, cached.Item);
-                Cache[file] = (info.Length, info.LastWriteTimeUtc, updatedCached);
-                _indexDirty = true;
+                var (updatedCached, consumedLength) = DescribeAppended(file, info, cached.Length, cached.Item);
+                if (consumedLength != cached.Length || !Equals(updatedCached, cached.Item))
+                {
+                    Cache[file] = (consumedLength, info.LastWriteTimeUtc, updatedCached);
+                    _indexDirty = true;
+                }
                 return updatedCached;
             }
         }
 
         var headLen = (int)Math.Min(HeadBytes, info.Length);
-        var (header, first, headName) = ReadHeadSummary(file, headLen);
+        var (header, first, headName, headText) = ReadHeadSummary(file, headLen);
         if (first.Length == 0 && info.Length > headLen)
         {
             // 少数会话首行或系统消息超过 16KB 时，仅针对该文件补读到 64KB。
             headLen = (int)Math.Min(HeadFallbackBytes, info.Length);
-            (header, first, headName) = ReadHeadSummary(file, headLen);
+            (header, first, headName, headText) = ReadHeadSummary(file, headLen);
         }
         var cwd = header?.Cwd is { Length: > 0 } headerCwd ? headerCwd : ResolveFallbackCwd(file);
         if (string.IsNullOrEmpty(cwd)) return null;
 
-        string name = "";
-        string lastMessageAt = "";
-        string lastTimestamp = "";
-        string lastUserText = "";
+        string name;
+        string lastMessageAt;
+        string lastTimestamp;
+        string lastUserText;
         if (info.Length > headLen)
         {
             (name, lastMessageAt, lastTimestamp, lastUserText) = ReadTailSummary(file, info.Length);
         }
-        else if (headName.Length > 0)
+        else
         {
-            name = headName;
+            // 小文件已完整读入 headText，直接倒扫尾部提取最新 session_info 和最后消息时间，无需二次磁盘读取。
+            (name, lastMessageAt, lastTimestamp, lastUserText) = ParseTailSummaryText(headText, dropFirstLine: false);
         }
 
         // 绝不做几十 MB 的文件正文回扫：仅依次检查尾部窗口 → 本地名字缓存 → 文件头。
@@ -704,13 +1015,17 @@ public static class Sessions
         return item;
     }
 
-    private static SessionItem DescribeAppended(string file, FileInfo info, long cachedLength, SessionItem cachedItem)
+    private static (SessionItem Item, long ConsumedLength) DescribeAppended(string file, FileInfo info, long cachedLength, SessionItem cachedItem)
     {
         var deltaStart = Math.Max(cachedLength, info.Length - 65536);
-        var text = ReadRange(file, deltaStart, (int)(info.Length - deltaStart));
+        var (rawBytes, byteBefore) = ReadBytesWithPrev(file, deltaStart, (int)(info.Length - deltaStart));
+        var lastLf = Array.LastIndexOf(rawBytes, (byte)'\n');
+        var consumedLength = lastLf >= 0 ? deltaStart + lastLf + 1 : cachedLength;
+        var decodeLen = lastLf >= 0 ? lastLf + 1 : rawBytes.Length;
+        var text = Encoding.UTF8.GetString(rawBytes, 0, decodeLen);
         var lines = text.Split('\n');
         var scanForInfo = text.Contains("\"session_info\"", StringComparison.Ordinal);
-        var minIndex = deltaStart > cachedLength ? 1 : 0;
+        var minIndex = deltaStart > 0 && byteBefore != (byte)'\n' ? 1 : 0;
 
         var lastMessageAt = "";
         var lastTimestamp = "";
@@ -729,6 +1044,7 @@ public static class Sessions
             {
                 using var doc = JsonDocument.Parse(trimmed);
                 var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object) continue;
                 var type = Text(root, "type") ?? "";
                 if (maybeTimestamp && lastMessageAt.Length == 0 && Text(root, "timestamp") is { Length: > 0 } stamp)
                 {
@@ -748,7 +1064,8 @@ public static class Sessions
             }
         }
 
-        var activeStamp = lastMessageAt.Length > 0 ? lastMessageAt : lastTimestamp;
+        // 只在检测到真实 message 时间戳时推进 UpdatedAt（避免单独写 session_info 误触发自动解归档）。
+        var activeStamp = lastMessageAt.Length > 0 ? lastMessageAt : "";
         var updated = activeStamp.Length > 0 && DateTime.TryParse(activeStamp, out var stampTime)
             ? stampTime.ToLocalTime()
             : cachedItem.UpdatedAt;
@@ -765,7 +1082,7 @@ public static class Sessions
             RememberName(file, stampPrefix + foundName);
         }
 
-        return new SessionItem
+        var item = new SessionItem
         {
             File = cachedItem.File,
             Id = cachedItem.Id,
@@ -775,10 +1092,37 @@ public static class Sessions
             Caption = caption,
             UpdatedAt = updated,
         };
+        return (item, consumedLength);
+    }
+
+    private static (byte[] Data, int ByteBefore) ReadBytesWithPrev(string file, long start, int length)
+    {
+        if (length <= 0) return (Array.Empty<byte>(), -1);
+        using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, FileOptions.SequentialScan);
+        var byteBefore = -1;
+        if (start > 0)
+        {
+            stream.Seek(start - 1, SeekOrigin.Begin);
+            byteBefore = stream.ReadByte();
+        }
+        else
+        {
+            stream.Seek(0, SeekOrigin.Begin);
+        }
+        var buffer = new byte[length];
+        var read = 0;
+        while (read < length)
+        {
+            var count = stream.Read(buffer, read, length - read);
+            if (count <= 0) break;
+            read += count;
+        }
+        if (read < length) Array.Resize(ref buffer, read);
+        return (buffer, byteBefore);
     }
 
     /// 快速扫头部：拿到 session 头、首条用户消息和头部名字就提前停止，不解析其余无关 JSON 行。
-    private static (Record? Header, string FirstUser, string HeadName) ReadHeadSummary(string file, int length)
+    private static (Record? Header, string FirstUser, string HeadName, string RawText) ReadHeadSummary(string file, int length)
     {
         var text = ReadRange(file, 0, length);
         var lines = text.Split('\n');
@@ -807,7 +1151,7 @@ public static class Sessions
                 // 半条或写坏的行，跳过
             }
         }
-        return (header, firstUser, headName);
+        return (header, firstUser, headName, text);
     }
 
     /// 单次固定上限倒扫尾部：只解析最后几条含 timestamp / session_info 的行，拿到即停。
@@ -816,8 +1160,13 @@ public static class Sessions
         var length = (int)Math.Min(TailBytes, size);
         var start = size - length;
         var text = ReadRange(file, start, length);
+        return ParseTailSummaryText(text, dropFirstLine: start > 0);
+    }
+
+    private static (string Name, string LastMessageAt, string LastTimestamp, string LastUserText) ParseTailSummaryText(string text, bool dropFirstLine)
+    {
         var lines = text.Split('\n');
-        var minIndex = start > 0 ? 1 : 0;
+        var minIndex = dropFirstLine ? 1 : 0;
         var hasInfoToken = text.Contains("\"session_info\"", StringComparison.Ordinal);
 
         var name = "";
@@ -900,6 +1249,8 @@ public static class Sessions
 
     private static Record Read(JsonElement root)
     {
+        if (root.ValueKind != JsonValueKind.Object)
+            return new Record("", null, null, null, null, null, null);
         var type = Text(root, "type") ?? "";
         string? role = null;
         string? message = null;

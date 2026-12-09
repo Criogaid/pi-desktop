@@ -131,7 +131,9 @@ internal enum TerminalKind { Session, Shell, Update, Check }
 internal sealed record PendingTerminalInfo(string Key, string Cwd, TerminalKind Kind, DateTime StartedAt, bool Starting, bool Working);
 
 internal sealed record ExternalTermInfo(
-    string Tag, int Pid, string File, string? Cwd, string? SessionId, string? SessionName, DateTime? WorkingSince);
+    string Tag, int Pid, string File, string? Cwd, string? SessionId, string? SessionName, DateTime? WorkingSince, long? ProcStartMs, DateTime StatusMtimeUtc);
+
+internal enum ExternalTakeoverResult { Clear, HasWorking, HasLiveWindow, UnknownError, KillFailed }
 
 internal sealed record RestartTarget(string Key, string Cwd, TerminalKind Kind, string? SessionFile, bool WasActive);
 
@@ -142,12 +144,67 @@ internal sealed record DetachedState(DetachedTerminal[] Terminals, string? Activ
 
 internal static class Shell
 {
+    private static string? _cachedNode;
     public static IReadOnlyList<string> Interactive { get; } =
         [Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoLogo"];
     public static string AgentDir { get; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".pi", "agent");
-    public static string Node => ResolveNode() ?? @"C:\Program Files\nodejs\node.exe";
+    public static string Node
+    {
+        get
+        {
+            if (_cachedNode is { Length: > 0 } cached && File.Exists(cached)) return cached;
+            _cachedNode = ResolveNode();
+            return _cachedNode ?? @"C:\Program Files\nodejs\node.exe";
+        }
+    }
     public static string Launcher { get; } = Path.Combine(AgentDir, "bin", "pi-launcher.js");
+
+    /// 直接解析托管 Pi 的最终 CLI 入口（跳过 pi-launcher.js 的二次 node.exe spawnSync，每次开会话省 ~115ms），失败时回退到 Launcher。
+    public static (string ScriptPath, string? ManagedInstallRoot) ResolvePiEntry()
+    {
+        try
+        {
+            var installRoot = Path.Combine(AgentDir, "install");
+            var currentFile = Path.Combine(installRoot, "current-version");
+            if (File.Exists(currentFile))
+            {
+                var version = File.ReadAllText(currentFile).Trim();
+                if (version.Length > 0 && version != "." && version != ".."
+                    && version.All(c => char.IsLetterOrDigit(c) || c is '.' or '_' or '+' or '-'))
+                {
+                    var pkgDir = Path.Combine(installRoot, "releases", version, "node_modules", "@earendil-works", "pi-coding-agent");
+                    var pkgJson = Path.Combine(pkgDir, "package.json");
+                    if (File.Exists(pkgJson))
+                    {
+                        using var doc = JsonDocument.Parse(File.ReadAllText(pkgJson));
+                        if (doc.RootElement.ValueKind == JsonValueKind.Object
+                            && doc.RootElement.TryGetProperty("bin", out var bin))
+                        {
+                            string? relBin = bin.ValueKind == JsonValueKind.String
+                                ? bin.GetString()
+                                : bin.ValueKind == JsonValueKind.Object && bin.TryGetProperty("pi", out var piBin) && piBin.ValueKind == JsonValueKind.String
+                                    ? piBin.GetString()
+                                    : null;
+                            if (!string.IsNullOrWhiteSpace(relBin))
+                            {
+                                var fullPkg = Path.GetFullPath(pkgDir);
+                                var fullPkgPrefix = fullPkg.EndsWith(Path.DirectorySeparatorChar) ? fullPkg : fullPkg + Path.DirectorySeparatorChar;
+                                var cliPath = Path.GetFullPath(Path.Combine(fullPkg, relBin));
+                                if (cliPath.StartsWith(fullPkgPrefix, StringComparison.OrdinalIgnoreCase) && File.Exists(cliPath))
+                                    return (cliPath, installRoot);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // 回退到 pi-launcher.js
+        }
+        return (Launcher, null);
+    }
 
     public static string? ResolveNode()
     {
@@ -221,6 +278,8 @@ internal sealed class TerminalWindow
     public bool PreserveBackground { get; set; }
     public IntPtr PreviousForeground { get; set; }
     public bool CloseSent { get; set; }
+    public DateTime? CloseSentAt { get; set; }
+    public bool CloseTimedOut { get; set; }
     public bool Exited => Handle != IntPtr.Zero && !Native.IsWindow(Handle);
     public int? LaunchExitCode => _launcher is { HasExited: true } proc ? proc.ExitCode : null;
     public DateTime? WorkingSince { get; set; }
@@ -231,15 +290,23 @@ internal sealed class TerminalWindow
             "Microsoft", "WindowsApps", "wt.exe");
         if (!File.Exists(alias))
             throw new FileNotFoundException("找不到 Windows Terminal。请安装 Windows Terminal 并启用 wt.exe 执行别名。", alias);
+        if (!Directory.Exists(Cwd))
+            throw new DirectoryNotFoundException($"工作区目录不存在：{Cwd}");
 
         var start = new ProcessStartInfo(alias) { UseShellExecute = false, WorkingDirectory = Cwd };
         start.Environment.Remove("PI_DESK_TERM");
         start.Environment.Remove("PI_DESK_WINDOW_TOKEN");
-        var args = new List<string>
+        var args = new List<string> { "--window", "new" };
+        if (!PreserveBackground)
         {
-            "--window", "new", "--focus", "new-tab", "--startingDirectory", Cwd,
+            args.Add("--focus");
+            args.Add("new-tab");
+        }
+        args.AddRange(new[]
+        {
+            "--startingDirectory", Cwd,
             "--title", Title, "--suppressApplicationTitle", "--inheritEnvironment",
-        };
+        });
         if (Kind == TerminalKind.Shell)
         {
             args.AddRange(Shell.Interactive);
@@ -277,7 +344,10 @@ internal sealed class TerminalWindow
             start.Environment["PI_DESK"] = "1";
             start.Environment["PI_OFFLINE"] = "1";
             start.Environment["PI_DESK_WINDOW_TOKEN"] = Tag;
-            args.AddRange(new[] { Shell.Node, Shell.Launcher, "--extension", extension });
+            var (entryScript, managedInstallRoot) = Shell.ResolvePiEntry();
+            if (!string.IsNullOrEmpty(managedInstallRoot))
+                start.Environment["PI_MANAGED_INSTALL_ROOT"] = managedInstallRoot;
+            args.AddRange(new[] { Shell.Node, entryScript, "--extension", extension });
             if (SessionFile is not null) args.AddRange(new[] { "--session", SessionFile });
         }
         foreach (var arg in args) start.ArgumentList.Add(arg.Replace(";", "\\;", StringComparison.Ordinal));
@@ -381,7 +451,7 @@ internal sealed class TerminalHost : HwndHost
     private readonly HashSet<string> _warnedDuplicates = new(StringComparer.OrdinalIgnoreCase);
     private DateTime _lastExternalScanUtc = DateTime.MinValue;
     private readonly List<TerminalWindow> _closing = new();
-    private readonly DispatcherTimer _attachTimer = new() { Interval = TimeSpan.FromMilliseconds(80) };
+    private readonly DispatcherTimer _attachTimer = new() { Interval = TimeSpan.FromMilliseconds(25) };
     private readonly DispatcherTimer _alignmentTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
     private int _alignmentTicks;
     private TerminalWindow? _active;
@@ -520,7 +590,7 @@ internal sealed class TerminalHost : HwndHost
                 FailStart(window, $"嵌入 Windows Terminal 失败（{error.NativeErrorCode}）：{error.Message}");
             }
         }
-        if (_closing.All(w => w.Handle != IntPtr.Zero) && _windows.Values.All(w => w.Handle != IntPtr.Zero))
+        if (_closing.All(w => w.CloseTimedOut) && _windows.Values.All(w => w.Handle != IntPtr.Zero))
             _attachTimer.Stop();
     }
 
@@ -531,12 +601,14 @@ internal sealed class TerminalHost : HwndHost
             0, 0, 0, 0, _surface, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
         if (container == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
 
+        var origExStyle = Native.GetWindowLong(hwnd, Native.GWL_EXSTYLE);
+        var origStyle = Native.GetWindowLong(hwnd, Native.GWL_STYLE);
         try
         {
-            var exStyle = Native.GetWindowLong(hwnd, Native.GWL_EXSTYLE) & ~Native.WS_EX_TOOLWINDOW;
+            var exStyle = origExStyle & ~Native.WS_EX_TOOLWINDOW;
             Native.SetWindowLong(hwnd, Native.GWL_EXSTYLE, exStyle);
 
-            var style = (Native.GetWindowLong(hwnd, Native.GWL_STYLE)
+            var style = (origStyle
                 & ~(Native.WS_POPUP | Native.WS_OVERLAPPEDWINDOW | Native.WS_VISIBLE))
                 | Native.WS_CHILD | Native.WS_CLIPSIBLINGS;
             if (Native.SetWindowLong(hwnd, Native.GWL_STYLE, style) == 0 && Marshal.GetLastWin32Error() != 0)
@@ -555,7 +627,23 @@ internal sealed class TerminalHost : HwndHost
         }
         catch
         {
-            Native.DestroyWindow(container);
+            try
+            {
+                if (Native.IsWindow(hwnd))
+                {
+                    if (Native.GetParent(hwnd) == container)
+                        Native.SetParent(hwnd, IntPtr.Zero);
+                    Native.SetWindowLong(hwnd, Native.GWL_EXSTYLE, origExStyle);
+                    Native.SetWindowLong(hwnd, Native.GWL_STYLE, origStyle);
+                    Native.SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0,
+                        Native.SWP_NOSIZE | Native.SWP_NOMOVE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_FRAMECHANGED);
+                }
+            }
+            catch
+            {
+            }
+            if (!Native.IsWindow(hwnd) || Native.GetParent(hwnd) != container)
+                Native.DestroyWindow(container);
             throw;
         }
     }
@@ -619,7 +707,9 @@ internal sealed class TerminalHost : HwndHost
         if (thread == 0 || terminalThread == 0)
             return false;
 
-        var attached = thread != terminalThread && Native.AttachThreadInput(thread, terminalThread, true);
+        var crossThread = thread != terminalThread;
+        var attached = crossThread && Native.AttachThreadInput(thread, terminalThread, true);
+        if (crossThread && !attached) return false;
         try
         {
             var focused = Native.GetFocus();
@@ -633,7 +723,7 @@ internal sealed class TerminalHost : HwndHost
             Native.SetFocus(hwnd);
             var after = Native.GetFocus();
             focusInChild = after != IntPtr.Zero && Native.IsChild(hwnd, after);
-            return true;
+            return focusInChild || after == hwnd;
         }
         finally
         {
@@ -657,7 +747,7 @@ internal sealed class TerminalHost : HwndHost
 
     public string OpenSession(string? sessionFile, string cwd, bool activate = true, string? waitForCloseTag = null)
     {
-        SyncWindows(sessionFile is null ? null : new HashSet<string>(StringComparer.OrdinalIgnoreCase) { sessionFile });
+        SyncWindows(sessionFile is null ? null : new HashSet<string>(StringComparer.OrdinalIgnoreCase) { sessionFile }, forceExternalScan: false);
         var key = sessionFile ?? $"new:{Guid.NewGuid():N}";
         if (_windows.ContainsKey(key))
         {
@@ -806,9 +896,19 @@ internal sealed class TerminalHost : HwndHost
             if (window.Container != IntPtr.Zero) Native.DestroyWindow(window.Container);
             return true;
         }
-        if (window.CloseSent) return false;
+        if (window.CloseSent)
+        {
+            if (!window.CloseTimedOut && window.CloseSentAt is { } sentAt && DateTime.Now - sentAt >= TimeSpan.FromSeconds(15))
+            {
+                // 窗口仍存活时不除名（继续保留在 _closing 以保护 tag 不被孤儿扫描误杀），仅停止高频轮询，等窗口真正退出再回收容器。
+                window.CloseTimedOut = true;
+                TerminalWindow.Log($"警告：Windows Terminal 尚未响应关闭请求，继续保留跟踪以防误杀 tag={window.Tag} hwnd=0x{hwnd:X}");
+            }
+            return false;
+        }
 
         window.CloseSent = true;
+        window.CloseSentAt = DateTime.Now;
         if (!Native.PostMessage(hwnd, Native.WM_CLOSE, IntPtr.Zero, IntPtr.Zero))
             TerminalWindow.Log($"关闭 Windows Terminal 失败 tag={window.Tag}：{Marshal.GetLastWin32Error()}");
         return false;
@@ -840,7 +940,7 @@ internal sealed class TerminalHost : HwndHost
         return _closing.Count == 0;
     }
 
-    public void SyncWindows(IReadOnlySet<string>? visibleSessions = null)
+    public void SyncWindows(IReadOnlySet<string>? visibleSessions = null, bool forceExternalScan = true, bool allowAutoKill = true)
     {
         _closing.RemoveAll(TryCloseWindow);
         foreach (var window in _windows.Values.ToList())
@@ -863,12 +963,12 @@ internal sealed class TerminalHost : HwndHost
             SessionRebound?.Invoke(oldKey, file);
             TerminalWindow.Log($"标签绑定 tag={window.Tag} session={file}");
         }
-        ScanExternalTerms(force: true);
+        ScanExternalTerms(force: forceExternalScan, allowAutoKill: allowAutoKill);
         CheckDuplicates();
         PublishState();
     }
 
-    private sealed record TermStatus(string? File, string? Cwd, string? SessionId, string? SessionName, DateTime? WorkingSince, int? Pid, bool Alive);
+    private sealed record TermStatus(string? File, string? Cwd, string? SessionId, string? SessionName, DateTime? WorkingSince, int? Pid, long? ProcStartMs, bool Alive);
 
     private sealed record CachedTermFile(long Length, DateTime LastWriteTimeUtc, TermStatus? Status, bool KnownDead);
 
@@ -882,6 +982,7 @@ internal sealed class TerminalHost : HwndHost
         {
             using var doc = JsonDocument.Parse(File.ReadAllText(path));
             var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return null;
             var file = root.TryGetProperty("file", out var fileValue) && fileValue.ValueKind == JsonValueKind.String
                 && fileValue.GetString() is { Length: > 0 } filePath ? Path.GetFullPath(filePath) : null;
             var cwd = root.TryGetProperty("cwd", out var cwdValue) && cwdValue.ValueKind == JsonValueKind.String
@@ -894,21 +995,32 @@ internal sealed class TerminalHost : HwndHost
                 && started.TryGetDateTimeOffset(out var time) ? (DateTime?)time.LocalDateTime : null;
             var pid = root.TryGetProperty("pid", out var pidValue) && pidValue.ValueKind == JsonValueKind.Number
                 && pidValue.TryGetInt32(out var parsedPid) && parsedPid > 0 ? parsedPid : (int?)null;
+            var procStartMs = root.TryGetProperty("procStartMs", out var startValue) && startValue.ValueKind == JsonValueKind.Number
+                && startValue.TryGetInt64(out var parsedStart) && parsedStart > 0 ? parsedStart : (long?)null;
             var alive = !root.TryGetProperty("alive", out var aliveValue) || aliveValue.ValueKind != JsonValueKind.False;
-            return new TermStatus(file, cwd, sessionId, sessionName, workingSince, pid, alive);
+            return new TermStatus(file, cwd, sessionId, sessionName, workingSince, pid, procStartMs, alive);
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or ArgumentException or InvalidOperationException)
         {
             return null;
         }
     }
 
-    private static bool IsNodeProcessAlive(int pid)
+    private static bool IsVerifiedPiNodeProcess(int pid, long? procStartMs, DateTime statusMtimeUtc)
     {
         try
         {
             using var proc = Process.GetProcessById(pid);
-            return !proc.HasExited && string.Equals(proc.ProcessName, "node", StringComparison.OrdinalIgnoreCase);
+            if (proc.HasExited || !string.Equals(proc.ProcessName, "node", StringComparison.OrdinalIgnoreCase))
+                return false;
+            var actualStartUtc = proc.StartTime.ToUniversalTime();
+            if (procStartMs is { } expectedMs)
+            {
+                var expectedUtc = DateTimeOffset.FromUnixTimeMilliseconds(expectedMs).UtcDateTime;
+                return Math.Abs((actualStartUtc - expectedUtc).TotalSeconds) <= 5;
+            }
+            // 兼容旧版状态文件（无 procStartMs）：进程启动时间必须不晚于状态文件写入时间，防止 PID 复用误认。
+            return actualStartUtc <= statusMtimeUtc;
         }
         catch (Exception error) when (error is ArgumentException or InvalidOperationException or Win32Exception)
         {
@@ -916,16 +1028,71 @@ internal sealed class TerminalHost : HwndHost
         }
     }
 
+    private static HashSet<string> ReadOtherLiveHostTags()
+    {
+        var tags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            if (!File.Exists(StatePath)) return tags;
+            using var doc = JsonDocument.Parse(File.ReadAllText(StatePath));
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return tags;
+            if (!root.TryGetProperty("pid", out var pidEl) || pidEl.ValueKind != JsonValueKind.Number || !pidEl.TryGetInt32(out var hostPid))
+                return tags;
+            if (hostPid <= 0 || hostPid == Environment.ProcessId) return tags;
+            if (root.TryGetProperty("alive", out var aliveEl) && aliveEl.ValueKind == JsonValueKind.False)
+                return tags;
+            using var proc = Process.GetProcessById(hostPid);
+            if (proc.HasExited || !string.Equals(proc.ProcessName, "PiDesk", StringComparison.OrdinalIgnoreCase))
+                return tags;
+            if (root.TryGetProperty("terminals", out var terms) && terms.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in terms.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.Object
+                        && item.TryGetProperty("tag", out var tEl)
+                        && tEl.ValueKind == JsonValueKind.String
+                        && tEl.GetString() is { Length: > 0 } t)
+                    {
+                        tags.Add(t);
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+        return tags;
+    }
+
     public void MarkStartupComplete() => _startupComplete = true;
 
-    private void ScanExternalTerms(bool force = false)
+    private bool ScanExternalTerms(bool force = false, bool allowAutoKill = true)
     {
         var now = DateTime.UtcNow;
-        if (!force && now - _lastExternalScanUtc < TimeSpan.FromSeconds(1.5)) return;
-        _lastExternalScanUtc = now;
+        if (!force && now - _lastExternalScanUtc < TimeSpan.FromSeconds(1.5)) return true;
 
+        if (!Directory.Exists(TermsDir))
+        {
+            _lastExternalScanUtc = now;
+            _externalByFile.Clear();
+            return true;
+        }
+
+        List<string> paths;
+        try
+        {
+            paths = Directory.EnumerateFiles(TermsDir, "*.wt.json").ToList();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            // 枚举失败保留上次快照，不崩溃也不清空外部终端记录。
+            TerminalWindow.Log($"扫描终端状态目录失败，保留上次快照：{error.Message}");
+            return false;
+        }
+
+        _lastExternalScanUtc = now;
         _externalByFile.Clear();
-        if (!Directory.Exists(TermsDir)) return;
 
         var trackedTags = _windows.Values
             .Concat(_closing)
@@ -933,18 +1100,11 @@ internal sealed class TerminalHost : HwndHost
             .Select(w => w.Tag)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        IEnumerable<string> paths;
-        try
-        {
-            paths = Directory.EnumerateFiles(TermsDir, "*.wt.json");
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-            return;
-        }
-
+        var otherHostTags = allowAutoKill ? ReadOtherLiveHostTags() : null;
+        var seenTermPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var path in paths)
         {
+            seenTermPaths.Add(path);
             var fileName = Path.GetFileName(path);
             if (!fileName.EndsWith(".wt.json", StringComparison.OrdinalIgnoreCase)) continue;
             var tag = fileName[..^".wt.json".Length];
@@ -972,7 +1132,12 @@ internal sealed class TerminalHost : HwndHost
             else
             {
                 status = ReadTermStatusFile(path);
-                var deadInitially = status is null || !status.Alive || status.Pid is null || string.IsNullOrEmpty(status.File);
+                if (status is null)
+                {
+                    // 瞬时读取或半写入失败不缓存为 KnownDead，下一轮重试。
+                    continue;
+                }
+                var deadInitially = !status.Alive || status.Pid is null || string.IsNullOrEmpty(status.File);
                 _termFileCache[path] = new CachedTermFile(info.Length, info.LastWriteTimeUtc, status, deadInitially);
                 if (deadInitially) continue;
             }
@@ -980,20 +1145,22 @@ internal sealed class TerminalHost : HwndHost
             if (status is null || !status.Alive || status.Pid is not { } pid || string.IsNullOrEmpty(status.File))
                 continue;
 
-            if (!IsNodeProcessAlive(pid))
+            if (!IsVerifiedPiNodeProcess(pid, status.ProcStartMs, info.LastWriteTimeUtc))
             {
                 _termFileCache[path] = new CachedTermFile(info.Length, info.LastWriteTimeUtc, status, KnownDead: true);
                 continue;
             }
 
-            // 后台无窗口孤儿若处于空闲状态（且已完成启动重接、无脱离状态文件、桌面确实不存在其 WT 窗口、已过缓冲期），才自动杀掉。
-            if (_startupComplete
+            // 仅在周期轮询（allowAutoKill=true）且满足全部守卫（非另一活跃宿主拥有、已过启动重接、无脱离清单、无顶层 WT 窗口、静默 >= 5s、启动时间匹配）时自动清理空闲孤儿。
+            if (allowAutoKill
+                && _startupComplete
                 && !File.Exists(DetachedPath)
+                && (otherHostTags is null || !otherHostTags.Contains(tag))
                 && status.WorkingSince is null
                 && now - info.LastWriteTimeUtc >= TimeSpan.FromSeconds(5)
                 && TerminalWindow.FindHandle($"PiDesk:{tag}") == IntPtr.Zero)
             {
-                if (TryKillNodeProcess(pid))
+                if (TryKillNodeProcess(pid, status.ProcStartMs, info.LastWriteTimeUtc, waitForExit: false))
                 {
                     TerminalWindow.Log($"自动终止空闲后台孤儿 Pi tag={tag} pid={pid} session={status.File}");
                     _termFileCache[path] = new CachedTermFile(info.Length, info.LastWriteTimeUtc, status, KnownDead: true);
@@ -1006,8 +1173,12 @@ internal sealed class TerminalHost : HwndHost
                 list = new List<ExternalTermInfo>();
                 _externalByFile[status.File] = list;
             }
-            list.Add(new ExternalTermInfo(tag, pid, status.File, status.Cwd, status.SessionId, status.SessionName, status.WorkingSince));
+            list.Add(new ExternalTermInfo(tag, pid, status.File, status.Cwd, status.SessionId, status.SessionName, status.WorkingSince, status.ProcStartMs, info.LastWriteTimeUtc));
         }
+
+        foreach (var stale in _termFileCache.Keys.Where(k => !seenTermPaths.Contains(k)).ToList())
+            _termFileCache.Remove(stale);
+        return true;
     }
 
     private void CheckDuplicates()
@@ -1093,26 +1264,33 @@ internal sealed class TerminalHost : HwndHost
             .Select(pair =>
             {
                 var summary = string.Join(",", pair.Value.OrderBy(e => e.Tag, StringComparer.OrdinalIgnoreCase)
-                    .Select(e => $"{e.Tag}:{e.Pid}:{e.WorkingSince is not null}"));
+                    .Select(e => $"{e.Tag}:{e.Pid}:{e.WorkingSince?.Ticks ?? 0}:{e.SessionName ?? ""}"));
                 return $"ext:{pair.Key}:{summary}";
             });
 
-    private static bool TryKillNodeProcess(int pid)
+    private static bool TryKillNodeProcess(int pid, long? procStartMs, DateTime statusMtimeUtc, bool waitForExit)
     {
         try
         {
             using var proc = Process.GetProcessById(pid);
-            if (!proc.HasExited && string.Equals(proc.ProcessName, "node", StringComparison.OrdinalIgnoreCase))
+            if (!IsVerifiedPiNodeProcess(pid, procStartMs, statusMtimeUtc))
+                return false;
+            proc.Kill(entireProcessTree: true);
+            if (waitForExit)
             {
-                proc.Kill(entireProcessTree: true);
-                return true;
+                try { return proc.WaitForExit(1500); } catch { return false; }
             }
+            return true;
         }
-        catch (Exception error) when (error is ArgumentException or InvalidOperationException or Win32Exception)
+        catch (ArgumentException)
         {
-            // Already exited or inaccessible.
+            // 进程已不存在
+            return true;
         }
-        return false;
+        catch (Exception error) when (error is InvalidOperationException or Win32Exception)
+        {
+            return false;
+        }
     }
 
     public bool HasExternalWorking(string? sessionFile) =>
@@ -1120,19 +1298,83 @@ internal sealed class TerminalHost : HwndHost
         && _externalByFile.TryGetValue(sessionFile, out var list)
         && list.Any(e => e.WorkingSince is not null);
 
+    /// 打开前统一做一次纯只读发现 + 实时所有权复核：
+    /// 绝不在核验阶段顺带杀其他无关会话；状态不可读、仍有活窗口、目标仍在工作或终止未确认退出时明确阻止打开。
+    public ExternalTakeoverResult RevalidateExternalsBeforeOpen(string sessionFile, bool allowKillWorking)
+    {
+        if (!ScanExternalTerms(force: true, allowAutoKill: false))
+            return ExternalTakeoverResult.UnknownError;
+
+        if (!_externalByFile.TryGetValue(sessionFile, out var list) || list.Count == 0)
+            return ExternalTakeoverResult.Clear;
+
+        var otherHostTags = ReadOtherLiveHostTags();
+        var liveTargets = new List<(ExternalTermInfo Info, TermStatus Status, DateTime MtimeUtc)>();
+        foreach (var ext in list.ToList())
+        {
+            if (otherHostTags.Contains(ext.Tag))
+                return ExternalTakeoverResult.HasLiveWindow;
+
+            var statusPath = TermStatusPath(ext.Tag);
+            FileInfo info;
+            try
+            {
+                info = new FileInfo(statusPath);
+            }
+            catch
+            {
+                return ExternalTakeoverResult.UnknownError;
+            }
+            if (!info.Exists) continue;
+            var fresh = ReadTermStatusFile(statusPath);
+            if (fresh is null)
+                return ExternalTakeoverResult.UnknownError;
+            if (!fresh.Alive || fresh.Pid is not { } pid) continue;
+            var mtime = info.LastWriteTimeUtc;
+            if (!IsVerifiedPiNodeProcess(pid, fresh.ProcStartMs, mtime)) continue;
+            if (!string.Equals(fresh.File, sessionFile, StringComparison.OrdinalIgnoreCase)) continue;
+
+            if (TerminalWindow.FindHandle($"PiDesk:{ext.Tag}") != IntPtr.Zero)
+                return ExternalTakeoverResult.HasLiveWindow;
+            if (!allowKillWorking && fresh.WorkingSince is not null)
+                return ExternalTakeoverResult.HasWorking;
+
+            liveTargets.Add((ext, fresh, mtime));
+        }
+
+        foreach (var (ext, fresh, mtime) in liveTargets)
+        {
+            if (fresh.Pid is { } pid)
+            {
+                if (!TryKillNodeProcess(pid, fresh.ProcStartMs, mtime, waitForExit: true))
+                    return ExternalTakeoverResult.KillFailed;
+                TerminalWindow.Log($"接管会话前已终止孤儿 Pi 进程 tag={ext.Tag} pid={pid} session={sessionFile}");
+            }
+        }
+        ScanExternalTerms(force: true, allowAutoKill: false);
+        return ExternalTakeoverResult.Clear;
+    }
+
     public int TerminateExternalFor(string sessionFile)
     {
+        if (!ScanExternalTerms(force: true, allowAutoKill: false)) return 0;
         if (!_externalByFile.TryGetValue(sessionFile, out var list) || list.Count == 0) return 0;
         var killed = 0;
         foreach (var ext in list.ToList())
         {
-            if (TryKillNodeProcess(ext.Pid))
+            var statusPath = TermStatusPath(ext.Tag);
+            var info = new FileInfo(statusPath);
+            var fresh = info.Exists ? ReadTermStatusFile(statusPath) : null;
+            var pid = fresh?.Pid ?? ext.Pid;
+            var procStartMs = fresh?.ProcStartMs ?? ext.ProcStartMs;
+            var mtime = info.Exists ? info.LastWriteTimeUtc : ext.StatusMtimeUtc;
+            if (TryKillNodeProcess(pid, procStartMs, mtime, waitForExit: true))
             {
                 killed += 1;
-                TerminalWindow.Log($"已终止后台未托管 Pi 进程 tag={ext.Tag} pid={ext.Pid} session={sessionFile}");
+                TerminalWindow.Log($"已终止后台未托管 Pi 进程 tag={ext.Tag} pid={pid} session={sessionFile}");
             }
         }
-        ScanExternalTerms(force: true);
+        ScanExternalTerms(force: true, allowAutoKill: false);
         return killed;
     }
 
@@ -1153,17 +1395,27 @@ internal sealed class TerminalHost : HwndHost
 
     public string? FindKeyByTarget(string? tag, string? key, string? sessionFile)
     {
-        if (!string.IsNullOrWhiteSpace(key) && _windows.TryGetValue(key, out var byKey) && !byKey.Exited)
-            return byKey.Key;
-
+        // 请求携带 tag 时严格按该终端实例匹配，绝不回退到同文件的新终端实例，避免误关/误聚焦重启后的新终端。
         if (!string.IsNullOrWhiteSpace(tag))
         {
-            var exactTag = _windows.Values.FirstOrDefault(w => !w.Exited && string.Equals(w.Tag, tag, StringComparison.OrdinalIgnoreCase));
-            if (exactTag is not null) return exactTag.Key;
-
-            var prefixMatches = _windows.Values.Where(w => !w.Exited && w.Tag.StartsWith(tag, StringComparison.OrdinalIgnoreCase)).ToList();
-            if (prefixMatches.Count == 1) return prefixMatches[0].Key;
+            var trimmedTag = tag.Trim();
+            var exactTag = _windows.Values.FirstOrDefault(w => !w.Exited && string.Equals(w.Tag, trimmedTag, StringComparison.OrdinalIgnoreCase));
+            TerminalWindow? matched = exactTag;
+            if (matched is null)
+            {
+                var prefixMatches = _windows.Values.Where(w => !w.Exited && w.Tag.StartsWith(trimmedTag, StringComparison.OrdinalIgnoreCase)).ToList();
+                if (prefixMatches.Count == 1) matched = prefixMatches[0];
+            }
+            if (matched is null) return null;
+            if (!string.IsNullOrWhiteSpace(sessionFile)
+                && matched.SessionFile is not null
+                && !string.Equals(matched.SessionFile, sessionFile, StringComparison.OrdinalIgnoreCase))
+                return null;
+            return matched.Key;
         }
+
+        if (!string.IsNullOrWhiteSpace(key) && _windows.TryGetValue(key, out var byKey) && !byKey.Exited)
+            return byKey.Key;
 
         if (!string.IsNullOrWhiteSpace(sessionFile))
         {
@@ -1195,10 +1447,10 @@ internal sealed class TerminalHost : HwndHost
         return false;
     }
 
-    public RebuildSession[] DetachAll(string? activeKey)
+    public (bool Success, string? Error, RebuildSession[] Fallback) DetachAll(string? activeKey)
     {
         if (_windows.Count == 0 && _closing.Count == 0)
-            return Array.Empty<RebuildSession>();
+            return (true, null, Array.Empty<RebuildSession>());
 
         _attachTimer.Stop();
         HideActive();
@@ -1209,9 +1461,13 @@ internal sealed class TerminalHost : HwndHost
         }
         _closing.Clear();
 
-        var detached = new List<DetachedTerminal>();
+        var detachedEntries = new List<DetachedTerminal>();
+        var detachedWindows = new List<TerminalWindow>();
+        var deadKeys = new List<string>();
+        var failedTags = new List<string>();
         var fallbackRebuild = new List<RebuildSession>();
-        foreach (var window in _windows.Values)
+
+        foreach (var window in _windows.Values.ToList())
         {
             if (window.Handle == IntPtr.Zero) window.Handle = window.FindHandle();
             var hwnd = window.Handle;
@@ -1238,35 +1494,99 @@ internal sealed class TerminalHost : HwndHost
                 Native.SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0,
                     Native.SWP_NOSIZE | Native.SWP_NOMOVE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_FRAMECHANGED | Native.SWP_HIDEWINDOW);
 
-                if (window.Container != IntPtr.Zero)
+                var stillOwned = Native.GetParent(hwnd) != IntPtr.Zero || Native.GetWindow(hwnd, Native.GW_OWNER) != IntPtr.Zero;
+                if (stillOwned)
                 {
-                    if (Native.GetParent(hwnd) == IntPtr.Zero && Native.GetWindow(hwnd, Native.GW_OWNER) == IntPtr.Zero)
-                    {
-                        Native.DestroyWindow(window.Container);
-                        window.Container = IntPtr.Zero;
-                    }
-                    else
-                    {
-                        TerminalWindow.Log($"警告：脱离后 WT 仍关联容器，跳过 DestroyWindow 避免误毁 tag={window.Tag} hwnd=0x{hwnd:X}");
-                    }
+                    TerminalWindow.Log($"错误：脱离失败，WT 仍关联父容器/所有者，中止关闭 tag={window.Tag} hwnd=0x{hwnd:X}");
+                    failedTags.Add(window.Tag);
+                    continue;
                 }
-                window.ReleaseLauncher();
-                detached.Add(new DetachedTerminal(
+
+                detachedWindows.Add(window);
+                detachedEntries.Add(new DetachedTerminal(
                     hwnd.ToInt64(), window.Tag, window.Key, window.Cwd, window.Kind, window.SessionFile, window.StartedAt));
-                TerminalWindow.Log($"脱离 Windows Terminal tag={window.Tag} hwnd=0x{hwnd:X}");
             }
             else
             {
                 window.ReleaseLauncher();
+                deadKeys.Add(window.Key);
                 if (window.Kind == TerminalKind.Session && File.Exists(window.SessionFile))
                     fallbackRebuild.Add(new RebuildSession(window.SessionFile!, window.Cwd, window.Title));
             }
         }
 
-        _windows.Clear();
-        SaveDetachedState(detached.Count > 0 ? new DetachedState(detached.ToArray(), activeKey) : null);
+        // 先合并任何既有未消费的 detached.json，防止多次尝试关闭互相覆盖；且任一项失败时回滚已脱离的窗口并保留 _windows。
+        var merged = MergeWithExistingDetached(detachedEntries);
+        var saveFailed = failedTags.Count == 0 && merged.Count > 0 && !SaveDetachedState(new DetachedState(merged.ToArray(), activeKey));
+
+        if (failedTags.Count > 0 || saveFailed)
+        {
+            foreach (var w in detachedWindows)
+            {
+                try
+                {
+                    if (w.Container != IntPtr.Zero)
+                    {
+                        Native.DestroyWindow(w.Container);
+                        w.Container = IntPtr.Zero;
+                    }
+                    if (w.Handle != IntPtr.Zero && Native.IsWindow(w.Handle))
+                        EmbedHandle(w, w.Handle);
+                }
+                catch (Exception error)
+                {
+                    TerminalWindow.Log($"取消关闭后回嵌终端失败 tag={w.Tag}：{error.Message}");
+                }
+            }
+            if (activeKey is not null && _windows.ContainsKey(activeKey))
+                ActivateKey(activeKey);
+            var errMsg = failedTags.Count > 0
+                ? $"有 {failedTags.Count} 个终端未能安全脱离主窗口，已中止关闭并保留运行中的终端。"
+                : "保存后台保活终端清单（detached.json）失败，已中止关闭以保护运行中的终端。";
+            return (false, errMsg, fallbackRebuild.ToArray());
+        }
+
+        if (merged.Count == 0)
+            SaveDetachedState(null);
+
+        foreach (var w in detachedWindows)
+        {
+            if (w.Container != IntPtr.Zero)
+            {
+                Native.DestroyWindow(w.Container);
+                w.Container = IntPtr.Zero;
+            }
+            w.ReleaseLauncher();
+            _windows.Remove(w.Key);
+            TerminalWindow.Log($"脱离 Windows Terminal tag={w.Tag} hwnd=0x{w.Handle:X}");
+        }
+        foreach (var k in deadKeys) _windows.Remove(k);
+
         PublishState(alive: false);
-        return fallbackRebuild.ToArray();
+        return (true, null, fallbackRebuild.ToArray());
+    }
+
+    private static List<DetachedTerminal> MergeWithExistingDetached(List<DetachedTerminal> newlyDetached)
+    {
+        var byTag = new Dictionary<string, DetachedTerminal>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            if (File.Exists(DetachedPath))
+            {
+                var existing = JsonSerializer.Deserialize<DetachedState>(File.ReadAllText(DetachedPath));
+                if (existing?.Terminals is not null)
+                {
+                    foreach (var item in existing.Terminals)
+                        byTag[item.Tag] = item;
+                }
+            }
+        }
+        catch
+        {
+        }
+        foreach (var item in newlyDetached)
+            byTag[item.Tag] = item;
+        return byTag.Values.ToList();
     }
 
     public (int Count, string? ActiveKey) ReattachDetached()
@@ -1278,18 +1598,26 @@ internal sealed class TerminalHost : HwndHost
         {
             state = JsonSerializer.Deserialize<DetachedState>(File.ReadAllText(DetachedPath));
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            TerminalWindow.Log($"读取脱离终端状态失败：{error.Message}");
-            state = null;
+            // 瞬时读取失败保留原清单，不销毁恢复入口。
+            TerminalWindow.Log($"读取脱离终端状态失败（保留原文件以便重试）：{error.Message}");
+            return (0, null);
         }
-        finally
+        catch (JsonException error)
+        {
+            TerminalWindow.Log($"脱离终端状态 JSON 损坏，清理：{error.Message}");
+            DeleteFileQuiet(DetachedPath);
+            return (0, null);
+        }
+
+        if (state is null || state.Terminals.Length == 0)
         {
             DeleteFileQuiet(DetachedPath);
+            return (0, null);
         }
 
-        if (state is null || state.Terminals.Length == 0) return (0, null);
-
+        var remaining = new List<DetachedTerminal>();
         foreach (var item in state.Terminals)
         {
             var hwnd = TerminalWindow.ResolveLiveDetachedHandle(item.Hwnd, item.Tag);
@@ -1311,9 +1639,15 @@ internal sealed class TerminalHost : HwndHost
             }
             catch (Win32Exception error)
             {
-                TerminalWindow.Log($"重新接管失败 tag={item.Tag}（{error.NativeErrorCode}）：{error.Message}");
+                TerminalWindow.Log($"重新接管失败（保留清单项） tag={item.Tag}（{error.NativeErrorCode}）：{error.Message}");
+                remaining.Add(item);
             }
         }
+
+        if (remaining.Count > 0)
+            SaveDetachedState(new DetachedState(remaining.ToArray(), state.ActiveKey));
+        else
+            DeleteFileQuiet(DetachedPath);
 
         SyncWindows();
 
@@ -1333,12 +1667,12 @@ internal sealed class TerminalHost : HwndHost
         return (_windows.Count, resolvedActive);
     }
 
-    private static void SaveDetachedState(DetachedState? state)
+    private static bool SaveDetachedState(DetachedState? state)
     {
         if (state is null)
         {
             DeleteFileQuiet(DetachedPath);
-            return;
+            return true;
         }
         try
         {
@@ -1347,10 +1681,12 @@ internal sealed class TerminalHost : HwndHost
             var temp = $"{DetachedPath}.{Environment.ProcessId}.tmp";
             File.WriteAllText(temp, JsonSerializer.Serialize(state));
             File.Move(temp, DetachedPath, overwrite: true);
+            return true;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             TerminalWindow.Log($"保存脱离终端状态失败：{error.Message}");
+            return false;
         }
     }
 

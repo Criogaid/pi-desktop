@@ -122,6 +122,9 @@ try {
     if ($failurePath) { [IO.File]::WriteAllText($failurePath, $failure) }
 } finally {
     if ($request -and (Test-Path -LiteralPath $request)) { [IO.File]::Delete($request) }
+    if (-not $newMoved -and $staged -and (Test-Path -LiteralPath $staged)) {
+        Remove-Item -LiteralPath $staged -Recurse -Force -ErrorAction SilentlyContinue
+    }
     if ($old) { $old.Dispose() }
     if ($locked) { $mutex.ReleaseMutex() }
     $mutex.Dispose()

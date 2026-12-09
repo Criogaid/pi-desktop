@@ -138,7 +138,10 @@ function readSessionMeta(sessionFile, namesMap) {
   try {
     const st = statSync(sessionFile);
     const size = st.size;
-    updatedAt = st.mtime ? st.mtime.toISOString() : null;
+    const fallbackMtime = st.mtime ? st.mtime.toISOString() : null;
+    let headUpdatedAt = null;
+    let headTitle = "";
+    let headModel = null;
     const headBytes = Math.min(size, 32 * 1024);
     const headLines = readRange(sessionFile, 0, headBytes).split(/\r?\n/);
     for (const line of headLines) {
@@ -149,15 +152,15 @@ function readSessionMeta(sessionFile, namesMap) {
           if (typeof rec.id === "string") sessionId = rec.id;
           if (typeof rec.cwd === "string") cwd = rec.cwd;
         } else if (rec.type === "session_info" && typeof rec.name === "string" && rec.name) {
-          if (!title) title = rec.name;
+          headTitle = rec.name;
         } else if (rec.type === "message") {
-          if (typeof rec.timestamp === "string" && rec.timestamp) updatedAt = rec.timestamp;
+          if (typeof rec.timestamp === "string" && rec.timestamp) headUpdatedAt = rec.timestamp;
           if (!firstMessage && rec.message?.role === "user") {
             const t = cleanText(extractText(rec.message.content));
             if (t) firstMessage = t;
           }
           if (rec.message?.role === "assistant" && rec.message.model) {
-            lastModel = {
+            headModel = {
               provider: rec.message.provider || null,
               id: rec.message.model,
               name: rec.message.model,
@@ -169,6 +172,8 @@ function readSessionMeta(sessionFile, namesMap) {
       }
     }
 
+    let tailUpdatedAt = null;
+    let tailModel = null;
     if (size > headBytes) {
       const tailLen = Math.min(size, 64 * 1024);
       const tailLines = readRange(sessionFile, size - tailLen, tailLen).split(/\r?\n/).slice(1);
@@ -181,24 +186,27 @@ function readSessionMeta(sessionFile, namesMap) {
             tailTitle = rec.name;
           }
           if (rec.type === "message") {
-            if (typeof rec.timestamp === "string" && rec.timestamp) {
-              updatedAt = rec.timestamp;
+            if (!tailUpdatedAt && typeof rec.timestamp === "string" && rec.timestamp) {
+              tailUpdatedAt = rec.timestamp;
             }
-            if (!lastModel && rec.message?.role === "assistant" && rec.message.model) {
-              lastModel = {
+            if (!tailModel && rec.message?.role === "assistant" && rec.message.model) {
+              tailModel = {
                 provider: rec.message.provider || null,
                 id: rec.message.model,
                 name: rec.message.model,
               };
             }
           }
-          if (tailTitle && lastModel && updatedAt) break;
+          if (tailTitle && tailModel && tailUpdatedAt) break;
         } catch {
           // ignore
         }
       }
-      if (tailTitle) title = tailTitle;
     }
+    if (tailTitle) title = tailTitle;
+    else if (headTitle) title = headTitle;
+    lastModel = tailModel || headModel;
+    updatedAt = tailUpdatedAt || headUpdatedAt || fallbackMtime;
   } catch {
     // ignore read error
   }
@@ -217,7 +225,11 @@ function readSessionMeta(sessionFile, namesMap) {
   };
 }
 
+let legacyProcCache = { ts: 0, list: [] };
+
 function queryLegacyPiProcesses() {
+  const now = Date.now();
+  if (now - legacyProcCache.ts < 5000) return legacyProcCache.list;
   try {
     const psScript =
       "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | " +
@@ -229,9 +241,10 @@ function queryLegacyPiProcesses() {
       windowsHide: true,
       timeout: 6000,
     }).trim();
-    if (!out) return [];
-    const parsed = JSON.parse(out);
-    return Array.isArray(parsed) ? parsed : [parsed];
+    const parsed = out ? JSON.parse(out) : [];
+    const list = Array.isArray(parsed) ? parsed : [parsed];
+    legacyProcCache = { ts: now, list };
+    return list;
   } catch {
     return [];
   }
@@ -283,7 +296,7 @@ export function getHostStatus() {
   };
 }
 
-export function collectLiveSessions() {
+export function collectLiveSessions({ includeLegacy = true } = {}) {
   const namesMap = readSessionNames();
   const byTag = new Map();
 
@@ -385,7 +398,7 @@ export function collectLiveSessions() {
   }
 
   const knownPids = new Set(Array.from(byTag.values()).map((s) => s.pid).filter(Boolean));
-  const legacyProcs = queryLegacyPiProcesses().filter((p) => !knownPids.has(p.ProcessId));
+  const legacyProcs = includeLegacy ? queryLegacyPiProcesses().filter((p) => !knownPids.has(p.ProcessId)) : [];
   if (legacyProcs.length > 0) {
     const logEntries = parseLogEntries();
     const requestByTag = new Map();
@@ -736,14 +749,7 @@ export function listWorkspaces() {
     });
 }
 
-export function resolveSession(target, { includeClosed = false } = {}) {
-  if (!target || typeof target !== "string" || !target.trim()) {
-    throw new Error("Target session identifier is required.");
-  }
-  const q = target.trim();
-  const ql = q.toLowerCase();
-  const sessions = listSessions({ includeClosed, limit: 0 });
-
+function matchTargetInList(sessions, ql) {
   const exactTag = sessions.filter((s) => (s.tag || "").toLowerCase() === ql);
   if (exactTag.length === 1) return exactTag[0];
 
@@ -764,6 +770,64 @@ export function resolveSession(target, { includeClosed = false } = {}) {
       ? sessions.filter((s) => s.sessionId && s.sessionId.toLowerCase().endsWith(ql))
       : [];
   if (suffixId.length === 1) return suffixId[0];
+
+  return null;
+}
+
+export function resolveSession(target, { includeClosed = false } = {}) {
+  if (!target || typeof target !== "string" || !target.trim()) {
+    throw new Error("Target session identifier is required.");
+  }
+  const q = target.trim();
+  const ql = q.toLowerCase();
+
+  // 快速路径：先在不启动 PowerShell CIM 且不全盘扫历史会话的前提下按活终端精确匹配（< 10 ms）。
+  const fastLive = collectLiveSessions({ includeLegacy: false });
+  const fastHit = matchTargetInList(fastLive, ql);
+  if (fastHit) return fastHit;
+
+  // 若传入存在的绝对 .jsonl 路径且允许已关闭会话，直接读单个文件元数据，不扫全盘 2000+ 会话。
+  if (includeClosed && ql.endsWith(".jsonl") && existsSync(q)) {
+    const namesMap = loadNamesMap();
+    const meta = readSessionMeta(q, namesMap);
+    if (meta.cwd) {
+      return {
+        tag: null,
+        key: q,
+        pid: null,
+        state: "closed",
+        workingSince: null,
+        workingFor: "",
+        turnSeq: 0,
+        lastSettledAt: null,
+        model: meta.lastModel,
+        thinkingLevel: null,
+        active: false,
+        inboxReady: false,
+        inbox: null,
+        sessionId: meta.sessionId || basename(q, ".jsonl"),
+        shortId: meta.shortId || "PI",
+        workspace: meta.workspace || basename(meta.cwd),
+        cwd: meta.cwd,
+        sessionFile: q,
+        title: meta.title,
+        firstMessage: meta.firstMessage,
+        updatedAt: meta.updatedAt,
+        startedAt: null,
+        source: "disk",
+      };
+    }
+  }
+
+  const sessions = listSessions({ includeClosed, limit: 0 });
+  const exactHit = matchTargetInList(sessions, ql);
+  if (exactHit) return exactHit;
+
+  const exactShortId = sessions.filter((s) => (s.shortId || "").toLowerCase() === ql);
+  const suffixId =
+    ql.length >= 6
+      ? sessions.filter((s) => s.sessionId && s.sessionId.toLowerCase().endsWith(ql))
+      : [];
 
   const wsOrTitle = sessions.filter(
     (s) =>
@@ -1282,7 +1346,7 @@ function readGitSummary(cwd) {
   }
 }
 
-export async function waitForTurn(target, { afterSeq, timeoutMs = 1800000, readTurns = 4 } = {}) {
+export async function waitForTurn(target, { afterSeq, timeoutMs = 1800000, readTurns = 4, signal } = {}) {
   const session = resolveSession(target);
   if (!session.tag || session.tag.startsWith("pid-")) {
     throw new Error(`Session ${session.shortId} does not have a PiDesk window tag for waiting.`);
@@ -1335,7 +1399,22 @@ export async function waitForTurn(target, { afterSeq, timeoutMs = 1800000, readT
         }
         if (poll) clearInterval(poll);
         if (timer) clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
       };
+
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectWait(new Error("wait_aborted"));
+      };
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
 
       const evaluate = () => {
         if (settled) return;
@@ -1412,17 +1491,23 @@ export async function waitForMany(specs, { mode = "all", timeoutMs = 1800000, re
   );
 
   if (mode === "any") {
-    const first = await Promise.race(
-      normalized.map((item, index) =>
-        waitForTurn(item.target, { afterSeq: item.afterSeq, timeoutMs, readTurns }).then((result) => ({
-          index,
-          spec: item,
-          ok: true,
-          result,
-        })),
-      ),
+    const controller = new AbortController();
+    const promises = normalized.map((item, index) =>
+      waitForTurn(item.target, { afterSeq: item.afterSeq, timeoutMs, readTurns, signal: controller.signal }).then((result) => ({
+        index,
+        spec: item,
+        ok: true,
+        result,
+      })),
     );
-    return { mode: "any", completed: first };
+    // Avoid unhandled rejection warnings when losing waiters are aborted after the first settles.
+    for (const p of promises) p.catch(() => {});
+    try {
+      const first = await Promise.race(promises);
+      return { mode: "any", completed: first };
+    } finally {
+      controller.abort();
+    }
   }
 
   const settled = await Promise.allSettled(

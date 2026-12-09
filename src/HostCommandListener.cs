@@ -137,7 +137,10 @@ internal sealed class HostCommandListener : IDisposable
             };
             _watcher.Created += (_, _) => ScheduleDrain();
             _watcher.Renamed += (_, _) => ScheduleDrain();
-            _watcher.Error += (_, _) => _pollTimer.Interval = TimeSpan.FromMilliseconds(500);
+            _watcher.Error += (_, _) => _dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                if (!_disposed) _pollTimer.Interval = TimeSpan.FromMilliseconds(500);
+            }));
             watchOk = true;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)

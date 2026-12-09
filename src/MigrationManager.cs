@@ -8,7 +8,7 @@ using System.Text.Json.Nodes;
 namespace PiDesk;
 
 internal sealed record ExportPackageResult(string ZipPath, int FileCount, string Output);
-internal enum CpaAuthSeedStatus { AlreadyConfigured, Seeded, NotFound }
+internal enum CpaAuthSeedStatus { AlreadyConfigured, Seeded, NotFound, SkippedInvalidExisting }
 internal sealed record ImportConfigResult(int ImportedCount, int SkippedPrivateCount, string? BackupDir, CpaAuthSeedStatus CpaAuthStatus, string? CpaAuthSource);
 
 internal static class MigrationManager
@@ -205,75 +205,126 @@ internal static class MigrationManager
             ? agentDir
             : agentDir + Path.DirectorySeparatorChar;
 
-        string? backupDir = null;
-        var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
-        var imported = 0;
+        // 先校验所有条目：统一规范路径、二次过滤私有区并检查目标重复，全部通过后再暂存解包，避免半套覆盖。
+        var stageDir = Path.Combine(Path.GetTempPath(), $"pidesk-import-{Guid.NewGuid():N}");
+        var stagedFiles = new List<(string StagePath, string DestPath, string RelWin)>();
+        var seenDestinations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var skippedPrivate = 0;
 
-        foreach (var (entry, rel) in mapped)
+        try
         {
-            if (IsPrivatePath(rel))
+            foreach (var (entry, rel) in mapped)
             {
-                skippedPrivate += 1;
-                continue;
+                var relWinRaw = rel.Replace('/', Path.DirectorySeparatorChar);
+                var dest = Path.GetFullPath(Path.Combine(agentDir, relWinRaw));
+                if (!dest.StartsWith(agentRootWithSep, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException($"压缩包内包含非法路径：{rel}");
+
+                var canonicalRel = Path.GetRelativePath(agentDir, dest).Replace('\\', '/');
+                if (IsPrivatePath(canonicalRel))
+                {
+                    skippedPrivate += 1;
+                    continue;
+                }
+                if (!seenDestinations.Add(dest))
+                    throw new InvalidDataException($"压缩包内包含重复目标路径：{canonicalRel}");
+
+                var relWin = canonicalRel.Replace('/', Path.DirectorySeparatorChar);
+                var stagePath = Path.Combine(stageDir, relWin);
+                var stageParent = Path.GetDirectoryName(stagePath);
+                if (!string.IsNullOrEmpty(stageParent)) Directory.CreateDirectory(stageParent);
+
+                var ext = Path.GetExtension(canonicalRel);
+                if (TextExtensions.Contains(ext))
+                {
+                    using var stream = entry.Open();
+                    using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                    var text = reader.ReadToEnd();
+                    text = RestorePlaceholders(text, canonicalRel, ext, agentDir, homeDir, nodeExe);
+                    File.WriteAllText(stagePath, text, new UTF8Encoding(false));
+                }
+                else
+                {
+                    using var input = entry.Open();
+                    using var output = File.Create(stagePath);
+                    input.CopyTo(output);
+                }
+
+                stagedFiles.Add((stagePath, dest, relWin));
             }
 
-            var relWin = rel.Replace('/', Path.DirectorySeparatorChar);
-            var dest = Path.GetFullPath(Path.Combine(agentDir, relWin));
-            if (!dest.StartsWith(agentRootWithSep, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException($"压缩包内包含非法路径：{rel}");
+            string? backupDir = null;
+            var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            var imported = 0;
 
-            var destDir = Path.GetDirectoryName(dest);
-            if (!string.IsNullOrEmpty(destDir)) Directory.CreateDirectory(destDir);
-
-            if (File.Exists(dest))
+            foreach (var (stagePath, dest, relWin) in stagedFiles)
             {
-                backupDir ??= Path.Combine(agentDir, ".codex", "trash", $"import-backup-{stamp}");
-                var backupTarget = Path.Combine(backupDir, relWin);
-                var backupParent = Path.GetDirectoryName(backupTarget);
-                if (!string.IsNullOrEmpty(backupParent)) Directory.CreateDirectory(backupParent);
-                File.Copy(dest, backupTarget, overwrite: true);
+                var destDir = Path.GetDirectoryName(dest);
+                if (!string.IsNullOrEmpty(destDir)) Directory.CreateDirectory(destDir);
+
+                if (File.Exists(dest))
+                {
+                    backupDir ??= Path.Combine(agentDir, ".codex", "trash", $"import-backup-{stamp}");
+                    var backupTarget = Path.Combine(backupDir, relWin);
+                    var backupParent = Path.GetDirectoryName(backupTarget);
+                    if (!string.IsNullOrEmpty(backupParent)) Directory.CreateDirectory(backupParent);
+                    File.Copy(dest, backupTarget, overwrite: true);
+                }
+
+                File.Copy(stagePath, dest, overwrite: true);
+                imported += 1;
             }
 
-            var ext = Path.GetExtension(rel);
-            if (TextExtensions.Contains(ext))
-            {
-                using var stream = entry.Open();
-                using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-                var text = reader.ReadToEnd();
-                text = RestorePlaceholders(text, rel, ext, agentDir, homeDir, nodeExe);
-                File.WriteAllText(dest, text, new UTF8Encoding(false));
-            }
-            else
-            {
-                using var input = entry.Open();
-                using var output = File.Create(dest);
-                input.CopyTo(output);
-            }
-
-            imported += 1;
+            var (authStatus, authSource) = TryEnsureLocalCpaAuth(agentDir, homeDir);
+            return new ImportConfigResult(imported, skippedPrivate, backupDir, authStatus, authSource);
         }
-
-        var (authStatus, authSource) = TryEnsureLocalCpaAuth(agentDir, homeDir);
-        return new ImportConfigResult(imported, skippedPrivate, backupDir, authStatus, authSource);
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(stageDir)) Directory.Delete(stageDir, recursive: true);
+            }
+            catch
+            {
+            }
+        }
     }
 
     private static (CpaAuthSeedStatus Status, string? Source) TryEnsureLocalCpaAuth(string agentDir, string homeDir)
     {
         var authPath = Path.Combine(agentDir, "auth.json");
         JsonObject? existingRoot = null;
-        if (File.Exists(authPath))
+        var authExisted = File.Exists(authPath);
+        long origAuthLen = 0;
+        DateTime origAuthMtimeUtc = DateTime.MinValue;
+        if (authExisted)
         {
             try
             {
-                existingRoot = JsonNode.Parse(File.ReadAllText(authPath, Encoding.UTF8)) as JsonObject;
-                var existingKey = existingRoot?["custom"]?["key"]?.GetValue<string>();
-                if (!string.IsNullOrWhiteSpace(existingKey))
-                    return (CpaAuthSeedStatus.AlreadyConfigured, null);
+                var fi = new FileInfo(authPath);
+                origAuthLen = fi.Length;
+                origAuthMtimeUtc = fi.LastWriteTimeUtc;
+                var parsed = JsonNode.Parse(File.ReadAllText(authPath, Encoding.UTF8));
+                if (parsed is not JsonObject obj)
+                    return (CpaAuthSeedStatus.SkippedInvalidExisting, authPath);
+                existingRoot = obj;
+                if (existingRoot["custom"] is not null)
+                {
+                    if (existingRoot["custom"] is JsonObject customObj
+                        && customObj["key"] is JsonValue keyVal
+                        && keyVal.TryGetValue<string>(out var existingKey)
+                        && !string.IsNullOrWhiteSpace(existingKey))
+                    {
+                        return (CpaAuthSeedStatus.AlreadyConfigured, null);
+                    }
+                    // 已有 custom 节点但形状未知（可能包含其他认证字段），绝不整对象覆盖。
+                    return (CpaAuthSeedStatus.SkippedInvalidExisting, authPath);
+                }
             }
             catch
             {
-                existingRoot = null;
+                // 现有 auth.json 不可读或解析失败时绝不覆盖，避免丢失用户其他提供商凭据。
+                return (CpaAuthSeedStatus.SkippedInvalidExisting, authPath);
             }
         }
 
@@ -319,7 +370,42 @@ internal static class MigrationManager
         };
         Directory.CreateDirectory(agentDir);
         var json = root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n";
-        File.WriteAllText(authPath, json, new UTF8Encoding(false));
+
+        if (!authExisted)
+        {
+            try
+            {
+                using var fs = new FileStream(authPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                using var sw = new StreamWriter(fs, new UTF8Encoding(false));
+                sw.Write(json);
+                return (CpaAuthSeedStatus.Seeded, resolvedSource);
+            }
+            catch (IOException)
+            {
+                // 期间其他进程刚创建了 auth.json，不覆盖。
+                return (CpaAuthSeedStatus.SkippedInvalidExisting, authPath);
+            }
+        }
+
+        // 覆盖前必须备份成功，且复核文件在读取后未被其他进程修改。
+        try
+        {
+            var bakDir = Path.Combine(agentDir, ".codex", "trash", $"auth-backup-{DateTime.Now:yyyyMMdd-HHmmss}");
+            Directory.CreateDirectory(bakDir);
+            File.Copy(authPath, Path.Combine(bakDir, "auth.json"), overwrite: true);
+        }
+        catch
+        {
+            return (CpaAuthSeedStatus.SkippedInvalidExisting, authPath);
+        }
+
+        var recheck = new FileInfo(authPath);
+        if (!recheck.Exists || recheck.Length != origAuthLen || recheck.LastWriteTimeUtc != origAuthMtimeUtc)
+            return (CpaAuthSeedStatus.SkippedInvalidExisting, authPath);
+
+        var tmp = $"{authPath}.{Environment.ProcessId}.tmp";
+        File.WriteAllText(tmp, json, new UTF8Encoding(false));
+        File.Move(tmp, authPath, overwrite: true);
         return (CpaAuthSeedStatus.Seeded, resolvedSource);
     }
 

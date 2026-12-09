@@ -77,6 +77,8 @@ export default function (pi: ExtensionAPI) {
     return null;
   };
 
+  const procStartMs = Math.round(Date.now() - process.uptime() * 1000);
+
   const publish = (ctx: ExtensionContext | null, alive: boolean) => {
     if (ctx) lastCtx = ctx;
     const activeCtx = ctx ?? lastCtx;
@@ -92,6 +94,7 @@ export default function (pi: ExtensionAPI) {
       sessionId: lastSessionId,
       cwd: process.cwd(),
       pid: process.pid,
+      procStartMs,
       alive,
       workingSince,
       turnSeq,
